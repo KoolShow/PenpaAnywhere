@@ -80,6 +80,8 @@ export interface WorldStateSnapshot {
   penpaBlurOpacity: number;
   showUnavailableOptions: boolean;
   gridBoundsById: Record<string, GridBoundsNormalized>;
+  /** targetId (element or group ID) -> attached OS window title (Desktop Overlay mode only) */
+  attachedTargets: Record<string, string>;
 }
 
 export interface WorldGeometryDelta {
@@ -161,6 +163,7 @@ export type WorldCommand =
   | { type: 'remove-targets'; ids: string[] }
   | { type: 'lock-targets'; ids: string[] }
   | { type: 'unlock-target'; id: string }
+  | { type: 'toggle-attach-window'; ids: string[] }
   | { type: 'draw-interact'; gridId: string }
   | { type: 'penpa-pointer'; gridId: string; eventType: PenpaPointerType; u: number; v: number; opts?: PenpaPointerOpts }
   | { type: 'penpa-key'; gridId?: string; eventType: 'keydown' | 'keyup'; key: string; code: string; keyCode: number; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean; repeat: boolean }

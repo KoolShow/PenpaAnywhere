@@ -441,6 +441,57 @@ export async function startNativeSurfaceDrag(
   }
 }
 
+export interface AttachedWindowInfo {
+  handle: number;
+  title: string;
+  rect: { x: number; y: number; w: number; h: number };
+}
+
+export interface AttachedWindowMoveDelta {
+  targetId: string;
+  dxDesktop: number;
+  dyDesktop: number;
+  dxCss: number;
+  dyCss: number;
+}
+
+export async function attachTargetToWindowUnderPoint(params: {
+  targetId: string;
+  x: number;
+  y: number;
+  coordSpace: 'desktop' | 'main_viewport';
+}): Promise<AttachedWindowInfo | null> {
+  if (detectPlatform() !== 'tauri') return null;
+  try {
+    return await invokeTauri<AttachedWindowInfo | null>('attach_target_to_window_under_point', {
+      targetId: params.targetId,
+      x: params.x,
+      y: params.y,
+      coordSpace: params.coordSpace,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function detachTargetWindow(targetId: string): Promise<void> {
+  if (detectPlatform() !== 'tauri') return;
+  try {
+    await invokeTauri('detach_target_window', { targetId });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function detachAllWindowAttachments(): Promise<void> {
+  if (detectPlatform() !== 'tauri') return;
+  try {
+    await invokeTauri('detach_all_window_attachments');
+  } catch {
+    // non-fatal
+  }
+}
+
 export async function endNativeSurfaceDrag(): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
