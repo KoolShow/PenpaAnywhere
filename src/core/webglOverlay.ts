@@ -8,7 +8,18 @@ export type BlendRenderMode =
   | 'alpha-minrgb'
   | 'alpha-minrgb-inv';
 
-const VERT_SRC = `#version 300 es
+export function resolveEffectiveBlendMode(
+  mode: BlendRenderMode | undefined,
+  overlayActive: boolean,
+): BlendRenderMode {
+  const safeMode: BlendRenderMode = mode ?? 'alpha-minrgb';
+  if (!overlayActive) return safeMode;
+  if (safeMode === 'multiply') return 'alpha-minrgb';
+  if (safeMode === 'multiply-inv') return 'alpha-minrgb-inv';
+  return safeMode;
+}
+
+export const VERT_SRC = `#version 300 es
 precision highp float;
 const vec2 POS[3] = vec2[3](
   vec2(-1.0, -1.0),
@@ -20,7 +31,7 @@ void main() {
 }
 `;
 
-const FRAG_SRC = `#version 300 es
+export const FRAG_SRC = `#version 300 es
 precision highp float;
 
 uniform sampler2D u_tex;
@@ -141,7 +152,7 @@ void main() {
 }
 `;
 
-const MODE_TO_INT: Record<BlendRenderMode, number> = {
+export const MODE_TO_INT: Record<BlendRenderMode, number> = {
   multiply: 0,
   'multiply-inv': 1,
   'alpha-luma': 2,

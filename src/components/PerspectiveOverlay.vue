@@ -8,7 +8,8 @@ import {
   type Mat3,
   type Point2D,
 } from '../core/homography';
-import { WebGLPerspectiveRenderer, type BlendRenderMode } from '../core/webglOverlay';
+import type { BlendRenderMode } from '../core/webglOverlay';
+import { sharedWebglCompositor } from '../core/sharedWebglCompositor';
 import type { GridBoundsNormalized, PenpaIframeBridge } from '../core/penpaBridge';
 import {
   isElementPassThrough,
@@ -31,7 +32,6 @@ const props = defineProps<{
   bridge: PenpaIframeBridge | null;
   hasDomBackdrop: boolean;
   viewportTransform?: WorldViewportTransform;
-  worldBoundedToViewport: boolean;
   selected: boolean;
   multiSelected?: boolean;
   grouped?: boolean;
@@ -56,11 +56,15 @@ const emit = defineEmits<{
 const glCanvasEl = ref<HTMLCanvasElement | null>(null);
 const glError = ref<string | null>(null);
 
-let renderer: WebGLPerspectiveRenderer | null = null;
+let nextGridSlotSeq = 0;
+const compositorSlotId = `grid_slot_${++nextGridSlotSeq}_${Math.random().toString(36).slice(2, 7)}`;
+let slotRegistered = false;
 let rafId = 0;
 let unsubscribeBridge: (() => void) | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let needsRender = true;
+let cachedCanvasRect = { width: 0, height: 0 };
+let lastCheckedBridgeVer = -1;
 const activePointerDraw = ref(false);
 
 const currentBounds = ref<GridBoundsNormalized>({
@@ -199,7 +203,9 @@ function refreshBoundsFromBridge() {
     Math.abs(next.u0 - prev.u0) > 1e-4 ||
     Math.abs(next.v0 - prev.v0) > 1e-4 ||
     Math.abs(next.u1 - prev.u1) > 1e-4 ||
-    Math.abs(next.v1 - prev.v1) > 1e-4
+    Math.abs(next.v1 - prev.v1) > 1e-4 ||
+    next.canvasCssW !== prev.canvasCssW ||
+    next.canvasCssH !== prev.canvasCssH
   ) {
     currentBounds.value = next;
     emit('bounds-change', next);
@@ -214,6 +220,7 @@ watch(
       unsubscribeBridge();
       unsubscribeBridge = null;
     }
+    lastCheckedBridgeVer = -1;
     if (bridge) {
       unsubscribeBridge = bridge.subscribe(() => {
         refreshBoundsFromBridge();
@@ -228,11 +235,12 @@ watch(
 );
 
 function handleResize() {
-  if (!renderer || !glCanvasEl.value) return;
+  if (!slotRegistered || !glCanvasEl.value) return;
   const rect = glCanvasEl.value.getBoundingClientRect();
   if (rect.width < 1 || rect.height < 1) return;
+  cachedCanvasRect = { width: rect.width, height: rect.height };
   const dpr = window.devicePixelRatio || 1;
-  renderer.resize(rect.width, rect.height, dpr);
+  sharedWebglCompositor.syncTargetCanvasSize(glCanvasEl.value, rect.width, rect.height, dpr);
   needsRender = true;
 }
 
@@ -250,24 +258,45 @@ watch(
 
 function renderLoop() {
   rafId = requestAnimationFrame(renderLoop);
-  if (!renderer || !glCanvasEl.value) return;
+  if (!slotRegistered || !glCanvasEl.value) return;
   if (!props.element.visible) return;
 
   const dpr = window.devicePixelRatio || 1;
-  const rect = glCanvasEl.value.getBoundingClientRect();
-  if (rect.width < 1 || rect.height < 1) return;
-  if (renderer.resize(rect.width, rect.height, dpr)) {
+  if (cachedCanvasRect.width < 1 || cachedCanvasRect.height < 1) {
+    const rect = glCanvasEl.value.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    cachedCanvasRect = { width: rect.width, height: rect.height };
+  }
+  if (
+    sharedWebglCompositor.syncTargetCanvasSize(
+      glCanvasEl.value,
+      cachedCanvasRect.width,
+      cachedCanvasRect.height,
+      dpr,
+    )
+  ) {
     needsRender = true;
   }
 
   const bridge = props.bridge;
   if (bridge && bridge.isReady()) {
-    refreshBoundsFromBridge();
-    const srcCanvas = bridge.getCanvas();
     const ver = bridge.getFrameVersion();
-    if (srcCanvas) {
-      const uploaded = renderer.uploadSourceIfNeeded(srcCanvas, ver);
-      if (uploaded) needsRender = true;
+    if (ver !== lastCheckedBridgeVer) {
+      lastCheckedBridgeVer = ver;
+      refreshBoundsFromBridge();
+      const srcCanvas = bridge.getCanvas();
+      if (srcCanvas) {
+        try {
+          const uploaded = sharedWebglCompositor.uploadSlotSourceIfNeeded(
+            compositorSlotId,
+            srcCanvas,
+            ver,
+          );
+          if (uploaded) needsRender = true;
+        } catch (err) {
+          glError.value = err instanceof Error ? err.message : String(err);
+        }
+      }
     }
   }
 
@@ -276,19 +305,29 @@ function renderLoop() {
 
   const invH = homographyState.value.invH;
   if (!invH) {
-    renderer.clear();
+    sharedWebglCompositor.clearTargetCanvas(glCanvasEl.value);
     return;
   }
-  renderer.render(
-    invH,
-    dpr,
-    effectiveShaderMode.value,
-    props.element.opacity,
-    0.99,
-    webglClipRect.value,
-    isCropping.value ? 0.3 : 0.0,
-    props.element.enhanceOpacity,
-  );
+  try {
+    sharedWebglCompositor.renderSlotTo(
+      compositorSlotId,
+      glCanvasEl.value,
+      cachedCanvasRect.width,
+      cachedCanvasRect.height,
+      dpr,
+      {
+        invH,
+        mode: effectiveShaderMode.value,
+        opacity: props.element.opacity,
+        whiteThreshold: 0.99,
+        clipRect: webglClipRect.value,
+        outsideOpacity: isCropping.value ? 0.3 : 0.0,
+        enhanceOpacity: props.element.enhanceOpacity,
+      },
+    );
+  } catch (err) {
+    glError.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 function clientToPenpaUv(clientX: number, clientY: number): { u: number; v: number } | null {
@@ -312,7 +351,6 @@ const { beginDrag, beginCropPan } = useWholeElementDrag({
   getElement: () => props.element,
   getCropDraft: () => props.cropDraft,
   getViewport: () => effectiveViewport.value,
-  isWorldBounded: () => props.worldBoundedToViewport,
   onMoveStart: (id) => emit('move-start', id),
   onTranslateBy: (id, dx, dy) => emit('translate-by', id, dx, dy),
   onUpdateCorners: (id, corners) => emit('update-corners', id, corners),
@@ -457,29 +495,24 @@ function onSurfaceDoubleClick(e: MouseEvent) {
   emit('toggle-crop', props.element.id);
 }
 
-function onContextLost(e: Event) {
-  e.preventDefault();
-  renderer?.destroy();
-  renderer = null;
-}
-
-function onContextRestored() {
-  if (!glCanvasEl.value) return;
-  try {
-    renderer = new WebGLPerspectiveRenderer(glCanvasEl.value);
-    handleResize();
-    needsRender = true;
-  } catch (err) {
-    glError.value = err instanceof Error ? err.message : String(err);
+function onSurfaceKeyDown(e: KeyboardEvent) {
+  if (effectivePassThrough.value || props.element.locked) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.stopPropagation();
+    emit('select', props.element.id, false);
   }
 }
 
 onMounted(() => {
   try {
     if (glCanvasEl.value) {
-      glCanvasEl.value.addEventListener('webglcontextlost', onContextLost);
-      glCanvasEl.value.addEventListener('webglcontextrestored', onContextRestored);
-      renderer = new WebGLPerspectiveRenderer(glCanvasEl.value);
+      sharedWebglCompositor.registerSlot(compositorSlotId, () => {
+        lastCheckedBridgeVer = -1;
+        handleResize();
+        needsRender = true;
+      });
+      slotRegistered = true;
       handleResize();
       rafId = requestAnimationFrame(renderLoop);
     }
@@ -491,35 +524,67 @@ onMounted(() => {
     resizeObserver.observe(glCanvasEl.value);
   }
   window.addEventListener('resize', handleResize);
+  window.visualViewport?.addEventListener('resize', handleResize);
+  window.screen?.orientation?.addEventListener?.('change', handleResize);
 });
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(rafId);
-  glCanvasEl.value?.removeEventListener('webglcontextlost', onContextLost);
-  glCanvasEl.value?.removeEventListener('webglcontextrestored', onContextRestored);
   resizeObserver?.disconnect();
   resizeObserver = null;
   window.removeEventListener('resize', handleResize);
+  window.visualViewport?.removeEventListener('resize', handleResize);
+  window.screen?.orientation?.removeEventListener?.('change', handleResize);
   if (unsubscribeBridge) unsubscribeBridge();
-  renderer?.destroy(true);
-  renderer = null;
+  if (slotRegistered) {
+    sharedWebglCompositor.unregisterSlot(compositorSlotId);
+    slotRegistered = false;
+  }
 });
 
 function renderFrameNow(): HTMLCanvasElement | null {
-  if (!glCanvasEl.value || !renderer) return null;
+  if (!glCanvasEl.value || !slotRegistered) return null;
+  handleResize();
+  const bridge = props.bridge;
+  if (bridge && bridge.isReady()) {
+    const srcCanvas = bridge.getCanvas();
+    if (srcCanvas) {
+      try {
+        sharedWebglCompositor.uploadSlotSourceIfNeeded(
+          compositorSlotId,
+          srcCanvas,
+          bridge.getFrameVersion(),
+        );
+      } catch (err) {
+        glError.value = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
   const invH = homographyState.value.invH;
-  if (invH) {
-    const dpr = window.devicePixelRatio || 1;
-    renderer.render(
-      invH,
+  if (!invH) {
+    sharedWebglCompositor.clearTargetCanvas(glCanvasEl.value);
+    return glCanvasEl.value;
+  }
+  const dpr = window.devicePixelRatio || 1;
+  try {
+    sharedWebglCompositor.renderSlotTo(
+      compositorSlotId,
+      glCanvasEl.value,
+      cachedCanvasRect.width,
+      cachedCanvasRect.height,
       dpr,
-      effectiveShaderMode.value,
-      props.element.opacity,
-      0.99,
-      webglClipRect.value,
-      0.0,
-      props.element.enhanceOpacity,
+      {
+        invH,
+        mode: effectiveShaderMode.value,
+        opacity: props.element.opacity,
+        whiteThreshold: 0.99,
+        clipRect: webglClipRect.value,
+        outsideOpacity: isCropping.value ? 0.3 : 0.0,
+        enhanceOpacity: props.element.enhanceOpacity,
+      },
     );
+  } catch (err) {
+    glError.value = err instanceof Error ? err.message : String(err);
   }
   return glCanvasEl.value;
 }
@@ -566,12 +631,15 @@ defineExpose({
       :points="hitPolyPointsSvg"
       class="ac-draw-hit-poly"
       :class="{ unlocked: !element.locked }"
+      :tabindex="!element.locked ? 0 : undefined"
+      :aria-label="!element.locked ? (element.label || messages.stage.gridDefaultLabel) : undefined"
       @pointerdown="onSurfacePointerDown"
       @pointermove="onSurfacePointerMove"
       @pointerup="onSurfacePointerUp"
       @pointercancel="onSurfacePointerUp"
       @contextmenu="onSurfaceContextMenu"
       @dblclick="onSurfaceDoubleClick"
+      @keydown="onSurfaceKeyDown"
     />
   </svg>
 
@@ -627,12 +695,17 @@ defineExpose({
   cursor: move;
 }
 
+.ac-draw-hit-poly.unlocked:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+}
+
 .ac-gl-error {
   position: fixed;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 1200;
+  max-width: calc(100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 32px);
   padding: 12px 16px;
   border-radius: 12px;
   background: var(--md-sys-color-error-container);
