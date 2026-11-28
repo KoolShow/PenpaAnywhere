@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { safeAreaInsets } from '../core/safeArea';
-import { formatMessage, messages } from '../core/i18n';
+import { messages } from '../core/i18n';
 import { beginGlobalDrag, endGlobalDrag, tryCapturePointer, tryReleasePointer } from '../core/dragGuard';
 import MdIcon from './MdIcon.vue';
 import MdSlider from './MdSlider.vue';
@@ -35,6 +35,7 @@ const pos = ref({
   y: initSafe.top + 88,
 });
 let userPositioned = false;
+let keepPreview = false;
 
 const currentPercentLabel = computed(() => formatPercent(props.globalScale));
 const frozenPercentLabel = computed(() => formatPercent(frozenScale.value));
@@ -177,7 +178,8 @@ function onPointerUp(e: PointerEvent) {
   finishDrag();
 }
 
-function closeWindow() {
+function closeWindow(confirm = false) {
+  keepPreview = confirm;
   emit('update:visible', false);
 }
 
@@ -187,6 +189,10 @@ watch(
   () => props.visible,
   (vis, prev) => {
     if (!vis) {
+      if (!keepPreview && props.globalScale !== frozenScale.value) {
+        emit('update:globalScale', frozenScale.value);
+      }
+      keepPreview = false;
       finishDrag();
       emit('bounds-change', { x: -100, y: -100, w: 0, h: 0 });
       return;
@@ -267,7 +273,7 @@ onBeforeUnmount(() => {
           class="ac-icon-btn xs"
           :title="messages.scaleWindow.close"
           :aria-label="messages.scaleWindow.close"
-          @click="closeWindow"
+          @click="closeWindow()"
         >
           <MdIcon name="close" :size="16" />
         </button>
@@ -276,13 +282,10 @@ onBeforeUnmount(() => {
 
     <div class="ac-sw-body">
       <div class="ac-sw-readout-row">
+        <span>{{ frozenPercentLabel }}</span>
+        <MdIcon class="ac-sw-arrow" name="arrow_forward" :size="28" />
         <span class="ac-sw-current-val">{{ currentPercentLabel }}</span>
-        <span class="ac-sw-frozen-pill">
-          {{ formatMessage(messages.scaleWindow.frozenBadge, { pct: frozenPercentLabel }) }}
-        </span>
       </div>
-
-      <p class="ac-sw-desc">{{ messages.scaleWindow.sliderDesc }}</p>
 
       <div class="ac-sw-slider-wrap">
         <MdSlider
@@ -302,10 +305,9 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="ac-btn action sm"
-          :disabled="Math.abs(globalScale - frozenScale) < 0.001"
-          @click="emit('update:globalScale', frozenScale)"
+          @click="closeWindow()"
         >
-          {{ formatMessage(messages.scaleWindow.restoreEntry, { pct: frozenPercentLabel }) }}
+          {{ messages.scaleWindow.cancel }}
         </button>
         <button
           type="button"
@@ -313,9 +315,9 @@ onBeforeUnmount(() => {
           :disabled="Math.abs(globalScale - 1) < 0.001"
           @click="emit('update:globalScale', 1)"
         >
-          {{ messages.scaleWindow.reset100 }}
+          {{ messages.scaleWindow.reset }}
         </button>
-        <button type="button" class="ac-btn action primary sm" @click="closeWindow">
+        <button type="button" class="ac-btn action primary sm" @click="closeWindow(true)">
           {{ messages.scaleWindow.done }}
         </button>
       </div>
@@ -381,6 +383,7 @@ onBeforeUnmount(() => {
 }
 
 .ac-sw-body {
+  container-type: inline-size;
   padding: 12px 14px 14px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -390,36 +393,32 @@ onBeforeUnmount(() => {
 }
 
 .ac-sw-readout-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  width: max-content;
+  max-width: 100%;
+  align-self: center;
+  font-size: clamp(24px, 15cqi, 40px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+  color: var(--md-sys-color-on-surface-variant);
+  text-align: end;
+}
+
+.ac-sw-arrow :deep(path) {
+  stroke: currentColor;
+  /* Material Symbols paths use a 960-unit viewBox. */
+  stroke-width: 72;
+  stroke-linejoin: round;
 }
 
 .ac-sw-current-val {
-  font-size: 20px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  min-inline-size: 4ch;
   color: var(--md-sys-color-primary);
-  line-height: 1.1;
-}
-
-.ac-sw-frozen-pill {
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface-container-low);
-  color: var(--md-sys-color-on-surface-variant);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.ac-sw-desc {
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--md-sys-color-on-surface-variant);
+  text-align: start;
 }
 
 .ac-sw-slider-wrap {

@@ -2,6 +2,7 @@
 import { computed } from 'vue';
 import addSvg from '@material-symbols/svg-400/rounded/add.svg?raw';
 import arrowDownwardSvg from '@material-symbols/svg-400/rounded/arrow_downward.svg?raw';
+import arrowForwardSvg from '@material-symbols/svg-400/rounded/arrow_forward.svg?raw';
 import arrowUpwardSvg from '@material-symbols/svg-400/rounded/arrow_upward.svg?raw';
 import buildSvg from '@material-symbols/svg-400/rounded/build.svg?raw';
 import castSvg from '@material-symbols/svg-400/rounded/cast.svg?raw';
@@ -40,6 +41,7 @@ import visibilityOffSvg from '@material-symbols/svg-400/rounded/visibility_off.s
 const ICONS = {
   add: addSvg,
   arrow_downward: arrowDownwardSvg,
+  arrow_forward: arrowForwardSvg,
   arrow_upward: arrowUpwardSvg,
   build: buildSvg,
   cast: castSvg,
