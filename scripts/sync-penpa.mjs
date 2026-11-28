@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { build as viteBuild } from 'vite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 const targetDir = path.join(rootDir, 'public', 'penpa-edit');
+const bridgeEntry = path.join(rootDir, 'src', 'penpa-bridge', 'index.ts');
 const submoduleDir = process.env.PENPA_SUBMODULE_DIR || path.join(rootDir, 'penpa-edit');
 const docsDir = path.join(submoduleDir, 'docs');
 
@@ -73,14 +75,39 @@ async function run() {
   const indexPath = path.join(targetDir, 'index.html');
   let html = fs.readFileSync(indexPath, 'utf8');
 
+  const missingCritical = [];
   for (const asset of cdnAssets) {
     const ok = await downloadFile(asset.url, asset.dest);
     if (ok) {
       html = html.replace(asset.replacePattern, asset.replacement);
+    } else {
+      missingCritical.push(asset.url);
     }
   }
+  if (missingCritical.length > 0) {
+    console.error(
+      `Error: failed to cache required offline vendor assets:\n  - ${missingCritical.join('\n  - ')}`,
+    );
+    process.exit(1);
+  }
 
-  // Strip Google Analytics scripts so offline/transparent overlays don't hang or spam errors
+  // Strip Google Analytics & Google Tag Manager scripts so offline/transparent overlays don't hang or spam errors
+  html = html.replace(
+    /<!--\s*Google Tag Manager\s*-->[\s\S]*?<!--\s*End Google Tag Manager\s*-->/gi,
+    '',
+  );
+  html = html.replace(
+    /<!--\s*Google Tag Manager \(noscript\)\s*-->[\s\S]*?<!--\s*End Google Tag Manager \(noscript\)\s*-->/gi,
+    '',
+  );
+  html = html.replace(
+    /<script\b[^>]*>[\s\S]*?googletagmanager\.com\/gtm\.js[\s\S]*?<\/script>/gi,
+    '',
+  );
+  html = html.replace(
+    /<noscript>\s*<iframe[^>]*googletagmanager\.com\/ns\.html[^>]*><\/iframe>\s*<\/noscript>/gi,
+    '',
+  );
   html = html.replace(
     /<script\s+async\s+src="https:\/\/www\.googletagmanager\.com\/gtag\/js\?[^"]*"><\/script>/gi,
     '',
@@ -90,12 +117,32 @@ async function run() {
     '',
   );
 
-  // Copy our lightweight non-invasive bridge & dock CSS
+  // Copy stylesheet patches from src/penpa-patch
   if (fs.existsSync(patchDir)) {
     for (const file of fs.readdirSync(patchDir)) {
+      if (file === 'penpaanywhere-bridge.js') continue;
       fs.copyFileSync(path.join(patchDir, file), path.join(targetDir, file));
     }
   }
+
+  // Compile TypeScript bridge modules (src/penpa-bridge/index.ts -> IIFE penpaanywhere-bridge.js)
+  await viteBuild({
+    configFile: false,
+    logLevel: 'silent',
+    build: {
+      outDir: targetDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      minify: 'esbuild',
+      target: 'es2020',
+      lib: {
+        entry: bridgeEntry,
+        name: 'PenpaAnywhereBridge',
+        formats: ['iife'],
+        fileName: () => 'penpaanywhere-bridge.js',
+      },
+    },
+  });
 
   // Inject our dock stylesheet and bridge script without modifying any penpa core JS
   const dockTag = '    <link rel="stylesheet" type="text/css" href="./penpaanywhere-dock.css" />\n';

@@ -259,6 +259,11 @@ input[type="radio"]:checked + label.labelSu {
   box-shadow: 0 0 0 2px var(--md-sys-color-primary, #a8c7fa) !important;
 }
 
+input[type="radio"]:focus-visible + label {
+  outline: 2px solid var(--md-sys-color-secondary, #c2e7ff) !important;
+  outline-offset: 1px;
+}
+
 /* Shape & Composite cascading dropdown menus */
 .nav li span,
 .nav li ul li span {
@@ -399,6 +404,16 @@ input[type="number"]:focus,
 textarea:focus {
   outline: none;
   border-color: var(--md-sys-color-primary, #a8c7fa) !important;
+}
+
+select:focus-visible,
+input[type="text"]:focus-visible,
+input[type="number"]:focus-visible,
+textarea:focus-visible,
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary, #a8c7fa) !important;
+  outline-offset: 1px;
 }
 
 option {
