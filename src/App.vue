@@ -30,9 +30,12 @@ import { safeAreaInsets, type SafeAreaInsets } from './core/safeArea';
 import { beginGlobalDrag, endGlobalDrag, tryCapturePointer, tryReleasePointer } from './core/dragGuard';
 import { currentLocale, formatMessage, getPenpaLangCode, messages, setLocale } from './core/i18n';
 import {
+  attachTargetToWindowUnderPoint,
   bringNativeSurfaceToFront,
   broadcastWorldState,
   destroyNativeSurfaceWindow,
+  detachAllWindowAttachments,
+  detachTargetWindow,
   ensureNativeSurfaceWindow,
   getAllGridFrameMetas,
   getGridFrameRgba,
@@ -42,6 +45,7 @@ import {
   setNativeSurfaceTitle,
   setNativeSurfaceVisible,
   setOsMultiMonitorEnabled,
+  type AttachedWindowMoveDelta,
   type GridFrameMeta,
   type SharedBarPositionState,
   type SharedMultiMonitorHost,
@@ -461,6 +465,161 @@ function saveBarPositionForMonitor(st: SharedBarPositionState, monitorId?: strin
   }
 }
 const activeDraggingElementIds = ref<Set<string>>(new Set());
+const attachedTargets = ref<Record<string, string>>({});
+const canAttachWindow = computed(() => platform === 'tauri' && backdropMode.value === 'overlay');
+
+function detachTargetIds(ids: Iterable<string>) {
+  let changed = false;
+  const next = { ...attachedTargets.value };
+  for (const id of ids) {
+    if (id in next) {
+      delete next[id];
+      changed = true;
+      void detachTargetWindow(id);
+    }
+  }
+  if (changed) {
+    attachedTargets.value = next;
+  }
+}
+
+function clearAllWindowAttachments() {
+  if (Object.keys(attachedTargets.value).length > 0) {
+    attachedTargets.value = {};
+  }
+  void detachAllWindowAttachments();
+}
+
+async function toggleAttachTargets(ids: ReadonlyArray<string>) {
+  if (!canAttachWindow.value || ids.length === 0) return;
+  const uniqueIds = Array.from(new Set(ids.map((id) => resolveTargetId(id))));
+  if (uniqueIds.length === 0) return;
+
+  const allAttached = uniqueIds.every((id) => Boolean(attachedTargets.value[id]));
+  if (allAttached) {
+    detachTargetIds(uniqueIds);
+    showHostToast(messages.value.stage.attachDetached);
+    return;
+  }
+
+  let attachedCount = 0;
+  let lastTitle = '';
+  const coordSpace: 'desktop' | 'main_viewport' = elementsInPhysicalCoords.value
+    ? 'desktop'
+    : 'main_viewport';
+  const next = { ...attachedTargets.value };
+
+  for (const tid of uniqueIds) {
+    if (next[tid]) continue;
+    const target = allLayerTargets.value.find((t) => t.id === tid);
+    if (!target) continue;
+    const center = quadCentroid(target.corners);
+    const info = await attachTargetToWindowUnderPoint({
+      targetId: tid,
+      x: center.x,
+      y: center.y,
+      coordSpace,
+    });
+    if (info) {
+      next[tid] = info.title;
+      attachedCount += 1;
+      lastTitle = info.title;
+    }
+  }
+
+  if (attachedCount > 0) {
+    attachedTargets.value = next;
+    showHostToast(formatMessage(messages.value.stage.attachSuccess, { title: lastTitle }));
+  } else {
+    showHostToast(messages.value.stage.attachNotFound);
+  }
+}
+
+function applyAttachedWindowMoves(deltas: ReadonlyArray<AttachedWindowMoveDelta>) {
+  if (backdropMode.value !== 'overlay' || deltas.length === 0) return;
+  const dragging = activeDraggingElementIds.value;
+  const useDesktop = elementsInPhysicalCoords.value;
+  const monitors = multiMonitorOverlayActive.value ? osMonitors.value : [];
+  const nextCornersById = new Map<string, [Point2D, Point2D, Point2D, Point2D]>();
+  const elById = new Map(elements.value.map((e) => [e.id, e]));
+
+  for (const delta of deltas) {
+    if (!attachedTargets.value[delta.targetId]) continue;
+    const dx = useDesktop ? delta.dxDesktop : delta.dxCss;
+    const dy = useDesktop ? delta.dyDesktop : delta.dyCss;
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
+    if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) continue;
+
+    const { leafIds } = collectTargetSubtree([delta.targetId]);
+    if (leafIds.size === 0) continue;
+    let anyDragging = false;
+    for (const lid of leafIds) {
+      if (dragging.has(lid)) {
+        anyDragging = true;
+        break;
+      }
+    }
+    if (anyDragging) continue;
+
+    const leaves: WorldElement[] = [];
+    for (const lid of leafIds) {
+      const el = elById.get(lid);
+      if (el) leaves.push(el);
+    }
+    if (leaves.length === 0) continue;
+
+    let prevCenter: Point2D | null = null;
+    let nextCenter: Point2D | null = null;
+    let prevMon: MonitorDescriptor | null = null;
+    let nextMon: MonitorDescriptor | null = null;
+    if (monitors.length > 1) {
+      const combinedQuad =
+        leaves.length === 1 ? leaves[0].corners : computeCombinedWorldQuad(leaves);
+      prevCenter = quadCentroid(combinedQuad);
+      nextCenter = { x: prevCenter.x + dx, y: prevCenter.y + dy };
+      prevMon = findMonitorContainingPhysicalPoint(prevCenter, monitors);
+      nextMon = findMonitorContainingPhysicalPoint(nextCenter, monitors);
+    }
+
+    for (const el of leaves) {
+      const base = nextCornersById.get(el.id) ?? el.corners;
+      let moved = base.map((p) => ({ x: p.x + dx, y: p.y + dy })) as [
+        Point2D,
+        Point2D,
+        Point2D,
+        Point2D,
+      ];
+      if (
+        prevMon &&
+        nextMon &&
+        nextCenter &&
+        Math.abs(prevMon.scale - nextMon.scale) > 0.01
+      ) {
+        moved = rescalePhysicalQuadForMonitorChange(
+          moved,
+          prevMon.scale,
+          nextMon.scale,
+          nextCenter,
+        );
+      }
+      nextCornersById.set(el.id, moved);
+    }
+  }
+
+  if (nextCornersById.size === 0) return;
+  elements.value = elements.value.map((el) => {
+    const moved = nextCornersById.get(el.id);
+    return moved ? ({ ...el, corners: moved } as WorldElement) : el;
+  });
+
+  if (multiMonitorActive.value) {
+    const cornersRecord: Record<string, [Point2D, Point2D, Point2D, Point2D]> = {};
+    for (const [id, q] of nextCornersById.entries()) {
+      cornersRecord[id] = q;
+    }
+    emitGeometryDelta(cornersRecord);
+  }
+}
 let worldStateRev = 0;
 let stateBroadcastPending = false;
 let reconcileDockQueue: Promise<void> = Promise.resolve();
@@ -1356,6 +1515,7 @@ function groupSelectedTargets() {
   const sortedTargets = [...targets].sort((a, b) => a.zIndex - b.zIndex);
   const directMemberIds = sortedTargets.map((t) => t.id);
 
+  detachTargetIds(directMemberIds);
   cancelCropDraft();
 
   const newGroup: ElementGroup = {
@@ -1417,6 +1577,7 @@ function ungroupTarget(groupId: string) {
     (mid) => validElementIds.has(mid) || validGroupIds.has(mid),
   );
   unmarkToolbarHidden([groupId]);
+  detachTargetIds([groupId]);
   if (hoveredLockedId.value === groupId) clearHoverLocked();
   selectedTargetIds.value = grp.locked ? [] : released;
 }
@@ -1448,6 +1609,8 @@ function lockTargets(ids: ReadonlyArray<string>) {
   if (ids.length === 0) return;
   const { targetIds, groupIds, leafIds } = collectTargetSubtree(ids);
   if (groupIds.size === 0 && leafIds.size === 0) return;
+
+  detachTargetIds([...targetIds, ...groupIds, ...leafIds]);
 
   if (
     cropDraft.value &&
@@ -1842,6 +2005,8 @@ function toggleTargetsVisible(ids: ReadonlyArray<string>, source: 'toolbar' | 'l
   const { targetIds, groupIds, leafIds } = collectTargetSubtree(ids);
   if (groupIds.size === 0 && leafIds.size === 0) return;
 
+  detachTargetIds([...targetIds, ...groupIds, ...leafIds]);
+
   const targetMap = new Map(allLayerTargets.value.map((t) => [t.id, t]));
   let anyVisible = false;
   for (const tid of targetIds) {
@@ -2023,6 +2188,8 @@ function removeTargets(ids: ReadonlyArray<string>) {
   if (!fullCanvasEnabled.value || ids.length === 0) return;
   const { targetIds, groupIds, leafIds } = collectTargetSubtree(ids);
   if (groupIds.size === 0 && leafIds.size === 0) return;
+
+  detachTargetIds([...targetIds, ...groupIds, ...leafIds]);
 
   if (
     cropDraft.value &&
@@ -2408,6 +2575,7 @@ function buildWorldStateSnapshot(): WorldStateSnapshot {
     penpaBlurOpacity: penpaBlurOpacity.value,
     showUnavailableOptions: showUnavailableOptions.value,
     gridBoundsById: boundsRecord,
+    attachedTargets: { ...attachedTargets.value },
   };
 }
 
@@ -2661,6 +2829,9 @@ function handleWorldCommand(cmd: WorldCommand) {
     case 'unlock-target':
       handleUnlockElement(cmd.id);
       break;
+    case 'toggle-attach-window':
+      void toggleAttachTargets(cmd.ids);
+      break;
     case 'draw-interact':
       onGridDrawInteract(cmd.gridId);
       break;
@@ -2851,6 +3022,7 @@ watch(
     showUnavailableOptions,
     osMonitors,
     gridBoundsMap,
+    attachedTargets,
   ],
   () => {
     if (!multiMonitorActive.value) return;
@@ -2921,6 +3093,7 @@ watch(backdropMode, async (mode) => {
     }
     await setOsFullscreenOverlay(true);
   } else {
+    clearAllWindowAttachments();
     await setOsClickThrough(false);
     await setOsFullscreenOverlay(false);
   }
@@ -3924,6 +4097,8 @@ let unlistenOverlayCursor: (() => void) | null = null;
 let unlistenChildOverlayCursor: (() => void) | null = null;
 let unlistenChildSafeArea: (() => void) | null = null;
 let unlistenChildSurfaceDragEnded: (() => void) | null = null;
+let unlistenAttachedWindowMoved: (() => void) | null = null;
+let unlistenAttachedWindowClosed: (() => void) | null = null;
 let unlistenGlobalDragCursor: (() => void) | null = null;
 let unlistenCursorMonitor: (() => void) | null = null;
 let unlistenWindowFocus: (() => void) | null = null;
@@ -4294,6 +4469,32 @@ onMounted(async () => {
           }
         },
       );
+      unlistenAttachedWindowMoved = await curWin.listen<AttachedWindowMoveDelta[]>(
+        'attached-window-moved',
+        (ev) => {
+          if (Array.isArray(ev.payload)) {
+            applyAttachedWindowMoves(ev.payload);
+          }
+        },
+      );
+      unlistenAttachedWindowClosed = await curWin.listen<string[]>(
+        'attached-window-closed',
+        (ev) => {
+          if (!Array.isArray(ev.payload) || ev.payload.length === 0) return;
+          let removedAny = false;
+          const next = { ...attachedTargets.value };
+          for (const tid of ev.payload) {
+            if (tid in next) {
+              delete next[tid];
+              removedAny = true;
+            }
+          }
+          if (removedAny) {
+            attachedTargets.value = next;
+            showHostToast(messages.value.stage.attachWindowClosed);
+          }
+        },
+      );
       unlistenGlobalDragCursor = await curWin.listen<[number, number]>(
         'overlay-global-cursor',
         (ev) => {
@@ -4393,6 +4594,11 @@ onBeforeUnmount(() => {
   unlistenChildSafeArea = null;
   unlistenChildSurfaceDragEnded?.();
   unlistenChildSurfaceDragEnded = null;
+  unlistenAttachedWindowMoved?.();
+  unlistenAttachedWindowMoved = null;
+  unlistenAttachedWindowClosed?.();
+  unlistenAttachedWindowClosed = null;
+  clearAllWindowAttachments();
   unlistenGlobalDragCursor?.();
   unlistenGlobalDragCursor = null;
   unlistenCursorMonitor?.();
@@ -4537,6 +4743,8 @@ onBeforeUnmount(() => {
     <TransformGizmo
       :selected-targets="selectedTargetsOnMainViewport"
       :show-selection-toolbar="showSelectionToolbarOnMainViewport"
+      :can-attach-window="canAttachWindow"
+      :attached-targets="attachedTargets"
       :crop-draft="cropDraft"
       :hovered-target="hoveredToolbarTarget"
       :linked-highlight-quad="linkedHighlightGridQuad"
@@ -4560,6 +4768,7 @@ onBeforeUnmount(() => {
       @toggle-visible="(ids) => toggleTargetsVisible(ids, 'toolbar')"
       @toggle-passthrough="toggleElementPassThrough"
       @toggle-dock="toggleTargetsDock"
+      @toggle-attach="toggleAttachTargets"
       @bring-front="bringTargetsFront"
       @send-back="sendTargetsBack"
       @remove-element="removeTargets"

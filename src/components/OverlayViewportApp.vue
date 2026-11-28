@@ -846,6 +846,8 @@ onBeforeUnmount(() => {
     <TransformGizmo
       :selected-targets="selectedTargets"
       :show-selection-toolbar="showSelectionToolbarOnThisViewport"
+      :can-attach-window="snapshot?.backdropMode === 'overlay'"
+      :attached-targets="snapshot?.attachedTargets ?? {}"
       :crop-draft="snapshot?.cropDraft ?? null"
       :hovered-target="hoveredTarget"
       :linked-highlight-quad="linkedHighlightGridQuad"
@@ -873,6 +875,7 @@ onBeforeUnmount(() => {
       @toggle-visible="(ids) => sendCmd({ type: 'toggle-visible', ids, source: 'toolbar' })"
       @toggle-passthrough="(id) => sendCmd({ type: 'toggle-passthrough', id })"
       @toggle-dock="(ids) => sendCmd({ type: 'toggle-dock', ids })"
+      @toggle-attach="(ids) => sendCmd({ type: 'toggle-attach-window', ids })"
       @bring-front="(ids) => sendCmd({ type: 'bring-front', ids })"
       @send-back="(ids) => sendCmd({ type: 'send-back', ids })"
       @remove-element="(ids) => sendCmd({ type: 'remove-targets', ids })"
