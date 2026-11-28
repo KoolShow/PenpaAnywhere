@@ -31,10 +31,14 @@ import {
 import { isPointInQuad, rectToQuad, type Point2D } from '../core/homography';
 import { loadCanvasImageBlob } from '../core/canvasMediaDb';
 import {
+  focusOsWindow,
   getAllGridFrameMetas,
+  getExpectedWindowLabel,
   getGridFrameRgba,
+  getOpenerSharedHost,
   getOsMonitors,
   getSharedMultiMonitorHost,
+  invokeTauri,
   notifyOsViewportReady,
   parseCurrentWindowRole,
   relayWorldCommand,
@@ -63,6 +67,7 @@ import { getInitialIsDebugBuild, getIsDebugBuild } from '../core/platform';
 
 const roleInfo = parseCurrentWindowRole();
 const targetMonitorId = ref<string>(roleInfo.monitorId ?? '');
+const myWindowLabel = getExpectedWindowLabel();
 const monitors = ref<MonitorDescriptor[]>([]);
 const snapshot = ref<WorldStateSnapshot | null>(null);
 const localHoveredTargetId = ref<string | null>(null);
@@ -206,9 +211,7 @@ watch(modalBlockingOnThisViewport, (open) => {
   if (open) {
     localHoveredTargetId.value = null;
     pullThemeLocaleFromHost();
-    void import('@tauri-apps/api/webviewWindow')
-      .then(({ getCurrentWebviewWindow }) => getCurrentWebviewWindow().setFocus())
-      .catch(() => {});
+    void focusOsWindow(myWindowLabel);
   }
 });
 
@@ -555,8 +558,8 @@ async function syncHitRegions() {
   }
 
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('update_hit_regions', {
+    await invokeTauri('update_hit_regions', {
+      targetLabel: myWindowLabel,
       enabled: !modalBlockingOnThisViewport.value,
       forceClickThrough: false,
       barRect: showControlBarOnThisViewport.value ? barRect.value : { x: 0, y: 0, w: 0, h: 0 },
@@ -650,92 +653,130 @@ onMounted(async () => {
   isDebugBuild = await getIsDebugBuild();
   monitors.value = await getOsMonitors();
 
-  // Connect directly to `main`'s same-renderer zero-copy GPU bridge & MediaStream registry if available
-  const sharedHost = getSharedMultiMonitorHost();
-  if (sharedHost) {
+  const applySnapshot = (nextSnap: WorldStateSnapshot) => {
+    snapshot.value = nextSnap;
+    if (Array.isArray(nextSnap.monitors) && nextSnap.monitors.length > 0) {
+      monitors.value = nextSnap.monitors;
+    }
+    const imgs = nextSnap.elements.filter(
+      (e): e is SerializedImageElement => e.kind === 'image',
+    );
+    void ensureImageBlobsLoaded(imgs);
+  };
+
+  const applyGeometryDelta = (delta: WorldGeometryDelta) => {
+    if (!snapshot.value) return;
+    const map = delta.cornersById;
+    snapshot.value = {
+      ...snapshot.value,
+      rev: delta.rev,
+      elements: snapshot.value.elements.map((el) =>
+        map[el.id] ? { ...el, corners: map[el.id] } : el,
+      ),
+    };
+  };
+
+  // Same-renderer linked mode (Windows WebView2 & macOS WKWebView):
+  // Route ALL state, events, and GPU resources synchronously through `main`'s SharedMultiMonitorHost.
+  // Never register Tauri `curWin.listen(...)` inside a linked child window (on macOS WKWebView,
+  // `wry` shares `main`'s WKUserContentController and skips child IPC handlers!).
+  const openerHost = getOpenerSharedHost();
+  if (openerHost) {
     const refreshSharedBridges = () => {
-      sharedBridges.value = new Map(sharedHost.getAllDockBridges());
+      sharedBridges.value = new Map(openerHost.getAllDockBridges());
     };
     const refreshSharedStreams = () => {
-      sharedScreenStreams.value = new Map(sharedHost.getAllScreenStreams());
+      sharedScreenStreams.value = new Map(openerHost.getAllScreenStreams());
     };
     refreshSharedBridges();
     refreshSharedStreams();
-    unlisteners.push(sharedHost.subscribeDockBridges(refreshSharedBridges));
-    unlisteners.push(sharedHost.subscribeScreenStreams(refreshSharedStreams));
-  }
-
-  try {
-    const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
-    const curWin = getCurrentWebviewWindow();
-    const winLabel = curWin.label;
-
+    unlisteners.push(openerHost.subscribeDockBridges(refreshSharedBridges));
+    unlisteners.push(openerHost.subscribeScreenStreams(refreshSharedStreams));
     unlisteners.push(
-      await curWin.listen<MonitorDescriptor[]>('monitors-changed', (ev) => {
-        if (Array.isArray(ev.payload)) monitors.value = ev.payload;
+      openerHost.subscribeMonitors((list) => {
+        if (Array.isArray(list)) monitors.value = list;
+      }),
+    );
+    unlisteners.push(openerHost.subscribeWorldState(applySnapshot));
+    unlisteners.push(openerHost.subscribeWorldGeometryDelta(applyGeometryDelta));
+    unlisteners.push(
+      openerHost.subscribeCursorPos(myWindowLabel, (x, y) => {
+        evaluateHoverAt(x, y);
       }),
     );
     unlisteners.push(
-      await curWin.listen<WorldStateSnapshot>('world-state', (ev) => {
-        if (!ev.payload) return;
-        snapshot.value = ev.payload;
-        if (Array.isArray(ev.payload.monitors) && ev.payload.monitors.length > 0) {
-          monitors.value = ev.payload.monitors;
-        }
-        const imgs = ev.payload.elements.filter(
-          (e): e is SerializedImageElement => e.kind === 'image',
-        );
-        void ensureImageBlobsLoaded(imgs);
-      }),
-    );
-    unlisteners.push(
-      await curWin.listen<WorldGeometryDelta>('world-geometry-delta', (ev) => {
-        if (!ev.payload || !snapshot.value) return;
-        const map = ev.payload.cornersById;
-        snapshot.value = {
-          ...snapshot.value,
-          rev: ev.payload.rev,
-          elements: snapshot.value.elements.map((el) =>
-            map[el.id] ? { ...el, corners: map[el.id] } : el,
-          ),
-        };
-      }),
-    );
-    unlisteners.push(
-      await curWin.listen<GridFrameMeta>('grid-frame-ready', (ev) => {
-        if (ev.payload) void fetchRemoteFrame(ev.payload);
-      }),
-    );
-    unlisteners.push(
-      await curWin.listen<[number, number]>('overlay-cursor-pos', (ev) => {
-        if (Array.isArray(ev.payload)) {
-          evaluateHoverAt(ev.payload[0], ev.payload[1]);
-        }
-      }),
-    );
-    unlisteners.push(
-      await curWin.listen<Record<string, string>>('app-theme-sync', (ev) => {
-        if (ev.payload) {
-          const rootStyle = document.documentElement.style;
-          for (const [k, v] of Object.entries(ev.payload)) {
-            rootStyle.setProperty(k, v);
-          }
+      openerHost.subscribeThemeTokens((tokens) => {
+        const rootStyle = document.documentElement.style;
+        for (const [k, v] of Object.entries(tokens)) {
+          rootStyle.setProperty(k, v);
         }
       }),
     );
 
-    const existingMetas = await getAllGridFrameMetas();
-    for (const meta of existingMetas) {
-      void fetchRemoteFrame(meta);
+    const initialSnap = openerHost.getLatestWorldState();
+    if (initialSnap) {
+      applySnapshot(initialSnap);
+    } else {
+      sendCmd({ type: 'request-snapshot', fromLabel: myWindowLabel });
     }
+  } else {
+    // Fallback for standalone separate-process viewport window
+    try {
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      const curWin = getCurrentWebviewWindow();
+      const winLabel = curWin.label;
 
-    sendCmd({ type: 'request-snapshot', fromLabel: winLabel });
-  } catch {
-    // ignore
+      unlisteners.push(
+        await curWin.listen<MonitorDescriptor[]>('monitors-changed', (ev) => {
+          if (Array.isArray(ev.payload)) monitors.value = ev.payload;
+        }),
+      );
+      unlisteners.push(
+        await curWin.listen<WorldStateSnapshot>('world-state', (ev) => {
+          if (ev.payload) applySnapshot(ev.payload);
+        }),
+      );
+      unlisteners.push(
+        await curWin.listen<WorldGeometryDelta>('world-geometry-delta', (ev) => {
+          if (ev.payload) applyGeometryDelta(ev.payload);
+        }),
+      );
+      unlisteners.push(
+        await curWin.listen<GridFrameMeta>('grid-frame-ready', (ev) => {
+          if (ev.payload) void fetchRemoteFrame(ev.payload);
+        }),
+      );
+      unlisteners.push(
+        await curWin.listen<[number, number]>('overlay-cursor-pos', (ev) => {
+          if (Array.isArray(ev.payload)) {
+            evaluateHoverAt(ev.payload[0], ev.payload[1]);
+          }
+        }),
+      );
+      unlisteners.push(
+        await curWin.listen<Record<string, string>>('app-theme-sync', (ev) => {
+          if (ev.payload) {
+            const rootStyle = document.documentElement.style;
+            for (const [k, v] of Object.entries(ev.payload)) {
+              rootStyle.setProperty(k, v);
+            }
+          }
+        }),
+      );
+
+      const existingMetas = await getAllGridFrameMetas();
+      for (const meta of existingMetas) {
+        void fetchRemoteFrame(meta);
+      }
+
+      sendCmd({ type: 'request-snapshot', fromLabel: winLabel });
+    } catch {
+      // ignore
+    }
   }
 
   await syncHitRegions();
-  await notifyOsViewportReady();
+  await notifyOsViewportReady(myWindowLabel);
 });
 
 onBeforeUnmount(() => {

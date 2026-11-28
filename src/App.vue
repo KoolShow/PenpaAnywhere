@@ -26,7 +26,7 @@ import {
   setThemeMode,
   themeMode,
 } from './core/theme';
-import { safeAreaInsets } from './core/safeArea';
+import { safeAreaInsets, type SafeAreaInsets } from './core/safeArea';
 import { beginGlobalDrag, endGlobalDrag, tryCapturePointer, tryReleasePointer } from './core/dragGuard';
 import { currentLocale, formatMessage, getPenpaLangCode, messages, setLocale } from './core/i18n';
 import {
@@ -48,6 +48,7 @@ import {
   type SharedThemeLocaleState,
 } from './core/multiMonitor';
 import type {
+  PenpaInputMessage,
   PenpaPointerOpts,
   PenpaPointerType,
   RemoteGridFrame,
@@ -418,6 +419,15 @@ const openedViewportWindows = new Map<string, Window | null>();
 const openedDockWindows = new Map<string, Window | null>();
 const sharedBridgeSubscribers = new Set<() => void>();
 const sharedScreenStreamSubscribers = new Set<() => void>();
+const sharedMonitorSubscribers = new Set<(monitors: MonitorDescriptor[]) => void>();
+const sharedWorldStateSubscribers = new Set<(snap: WorldStateSnapshot) => void>();
+const sharedWorldDeltaSubscribers = new Set<(delta: WorldGeometryDelta) => void>();
+const sharedThemeTokenSubscribers = new Set<(tokens: Record<string, string>) => void>();
+const sharedCursorSubscribers = new Map<string, Set<(x: number, y: number) => void>>();
+const sharedSafeAreaSubscribers = new Map<string, Set<(insets: SafeAreaInsets) => void>>();
+const sharedSurfaceDragEndedSubscribers = new Map<string, Set<() => void>>();
+const sharedPenpaInputSubscribers = new Map<string, Set<(msg: PenpaInputMessage) => void>>();
+let latestWorldStateSnapshot: WorldStateSnapshot | null = null;
 const activeCursorMonitorId = ref<string | null>(null);
 const modalMonitorId = ref<string | null>(null);
 const sharedBarPosition = ref<SharedBarPositionState | null>(savedState.bar ? { ...savedState.bar } : null);
@@ -474,6 +484,72 @@ function notifySharedScreenStreamSubscribers() {
     }
   }
 }
+
+function notifySharedMonitors(monitors: MonitorDescriptor[]) {
+  for (const fn of sharedMonitorSubscribers) {
+    try {
+      fn(monitors);
+    } catch {
+      // ignore detached child window listener
+    }
+  }
+}
+
+function notifySharedWorldState(snap: WorldStateSnapshot) {
+  latestWorldStateSnapshot = snap;
+  for (const fn of sharedWorldStateSubscribers) {
+    try {
+      fn(snap);
+    } catch {
+      // ignore detached child window listener
+    }
+  }
+}
+
+function notifySharedWorldDelta(delta: WorldGeometryDelta) {
+  for (const fn of sharedWorldDeltaSubscribers) {
+    try {
+      fn(delta);
+    } catch {
+      // ignore detached child window listener
+    }
+  }
+}
+
+function notifySharedThemeTokens(tokens: Record<string, string>) {
+  for (const fn of sharedThemeTokenSubscribers) {
+    try {
+      fn(tokens);
+    } catch {
+      // ignore detached child window listener
+    }
+  }
+}
+
+function deliverPenpaInputToDock(targetLabel: string, msg: PenpaInputMessage): Promise<void> {
+  const subs = sharedPenpaInputSubscribers.get(targetLabel);
+  if (subs && subs.size > 0) {
+    for (const fn of subs) {
+      try {
+        fn(msg);
+      } catch {
+        // ignore detached child window listener
+      }
+    }
+    return Promise.resolve();
+  }
+  return relayPenpaInput(targetLabel, msg);
+}
+
+function hasFallbackSeparateProcessWindows(): boolean {
+  return managedNativeDockIds.size > openedDockWindows.size;
+}
+
+watch(osMonitors, (list) => {
+  if (sharedMonitorSubscribers.size > 0) {
+    notifySharedMonitors(list);
+  }
+});
 
 watch(screenStreams, () => {
   notifySharedScreenStreamSubscribers();
@@ -606,10 +682,19 @@ watch(multiMonitorEnabled, async (enabled) => {
     openedDockWindows.clear();
     // Flush drafts on all native dock windows before tearing them down and restoring inline docks
     for (const gid of Array.from(managedNativeDockIds)) {
-      await relayPenpaInput(`dock-${gid}`, { type: 'save-draft' });
+      await deliverPenpaInputToDock(`dock-${gid}`, { type: 'save-draft' });
       await destroyNativeSurfaceWindow(`dock-${gid}`);
       managedNativeDockIds.delete(gid);
     }
+    sharedMonitorSubscribers.clear();
+    sharedWorldStateSubscribers.clear();
+    sharedWorldDeltaSubscribers.clear();
+    sharedThemeTokenSubscribers.clear();
+    sharedCursorSubscribers.clear();
+    sharedSafeAreaSubscribers.clear();
+    sharedSurfaceDragEndedSubscribers.clear();
+    sharedPenpaInputSubscribers.clear();
+    latestWorldStateSnapshot = null;
   } else {
     // Flush drafts on inline Penpa+ bridges before promoting them to persistent native dock windows
     for (const b of gridBridges.value.values()) {
@@ -1875,7 +1960,7 @@ function disposeGridResources(gridId: string) {
   gridBridges.value.get(gridId)?.suppressDraftSave?.();
   if (managedNativeDockIds.has(gridId)) {
     managedNativeDockIds.delete(gridId);
-    void relayPenpaInput(`dock-${gridId}`, { type: 'suppress-draft' }).then(() =>
+    void deliverPenpaInputToDock(`dock-${gridId}`, { type: 'suppress-draft' }).then(() =>
       destroyNativeSurfaceWindow(`dock-${gridId}`),
     );
   }
@@ -2188,9 +2273,12 @@ function syncAllPenpaThemeAndCss() {
     const tokens = getCurrentMd3Tokens();
     const cssText = customCssEnabled.value ? customCss.value : '';
     const lang = getPenpaLangCode(currentLocale.value);
-    void broadcastWorldState('app-theme-sync', tokens);
+    notifySharedThemeTokens(tokens);
+    if (hasFallbackSeparateProcessWindows()) {
+      void broadcastWorldState('app-theme-sync', tokens);
+    }
     for (const gid of managedNativeDockIds) {
-      void relayPenpaInput(`dock-${gid}`, {
+      void deliverPenpaInputToDock(`dock-${gid}`, {
         type: 'sync-theme',
         tokens,
         customCss: cssText,
@@ -2221,7 +2309,7 @@ function flushAllStateNow() {
   }
   if (multiMonitorActive.value) {
     for (const gid of managedNativeDockIds) {
-      void relayPenpaInput(`dock-${gid}`, { type: 'save-draft' });
+      void deliverPenpaInputToDock(`dock-${gid}`, { type: 'save-draft' });
     }
   }
 }
@@ -2326,7 +2414,11 @@ function buildWorldStateSnapshot(): WorldStateSnapshot {
 function scheduleWorldStateBroadcast(targetLabel?: string) {
   if (!multiMonitorActive.value) return;
   if (targetLabel) {
-    void broadcastWorldState('world-state', buildWorldStateSnapshot(), targetLabel);
+    const snap = buildWorldStateSnapshot();
+    notifySharedWorldState(snap);
+    if (hasFallbackSeparateProcessWindows()) {
+      void broadcastWorldState('world-state', snap, targetLabel);
+    }
     return;
   }
   if (stateBroadcastPending) return;
@@ -2334,7 +2426,11 @@ function scheduleWorldStateBroadcast(targetLabel?: string) {
   queueMicrotask(() => {
     stateBroadcastPending = false;
     if (!multiMonitorActive.value) return;
-    void broadcastWorldState('world-state', buildWorldStateSnapshot());
+    const snap = buildWorldStateSnapshot();
+    notifySharedWorldState(snap);
+    if (hasFallbackSeparateProcessWindows()) {
+      void broadcastWorldState('world-state', snap);
+    }
   });
 }
 
@@ -2344,7 +2440,10 @@ function emitGeometryDelta(cornersById: Record<string, [Point2D, Point2D, Point2
     rev: ++worldStateRev,
     cornersById,
   };
-  void broadcastWorldState('world-geometry-delta', delta);
+  notifySharedWorldDelta(delta);
+  if (hasFallbackSeparateProcessWindows()) {
+    void broadcastWorldState('world-geometry-delta', delta);
+  }
 }
 
 const mainFetchInFlightIds = new Set<string>();
@@ -2475,7 +2574,7 @@ function handleRemoteGridPointer(
     return;
   }
   if (multiMonitorActive.value) {
-    void relayPenpaInput(`dock-${gridId}`, {
+    void deliverPenpaInputToDock(`dock-${gridId}`, {
       type: 'pointer',
       eventType,
       u,
@@ -2575,7 +2674,7 @@ function handleWorldCommand(cmd: WorldCommand) {
       if (localBridge?.isReady()) {
         localBridge.dispatchKey(cmd.eventType, cmd);
       } else if (multiMonitorActive.value) {
-        void relayPenpaInput(`dock-${targetGridId}`, {
+        void deliverPenpaInputToDock(`dock-${targetGridId}`, {
           type: 'key',
           eventType: cmd.eventType,
           key: cmd.key,
@@ -2594,7 +2693,7 @@ function handleWorldCommand(cmd: WorldCommand) {
       const tokens = getCurrentMd3Tokens();
       const cssText = customCssEnabled.value ? customCss.value : '';
       const lang = getPenpaLangCode(currentLocale.value);
-      void relayPenpaInput(`dock-${cmd.gridId}`, {
+      void deliverPenpaInputToDock(`dock-${cmd.gridId}`, {
         type: 'sync-theme',
         tokens,
         customCss: cssText,
@@ -3770,7 +3869,7 @@ function onWindowKey(type: 'keydown' | 'keyup', e: KeyboardEvent) {
   } else if (multiMonitorActive.value) {
     const targetGridId = lastActiveGridId.value || gridElements.value[0]?.id;
     if (targetGridId) {
-      void relayPenpaInput(`dock-${targetGridId}`, {
+      void deliverPenpaInputToDock(`dock-${targetGridId}`, {
         type: 'key',
         eventType: type,
         key: e.key,
@@ -3822,6 +3921,9 @@ function onVisibilityChange() {
 }
 
 let unlistenOverlayCursor: (() => void) | null = null;
+let unlistenChildOverlayCursor: (() => void) | null = null;
+let unlistenChildSafeArea: (() => void) | null = null;
+let unlistenChildSurfaceDragEnded: (() => void) | null = null;
 let unlistenGlobalDragCursor: (() => void) | null = null;
 let unlistenCursorMonitor: (() => void) | null = null;
 let unlistenWindowFocus: (() => void) | null = null;
@@ -3996,7 +4098,79 @@ onMounted(async () => {
   };
 
   if (platform === 'tauri') {
+    const addKeyedSub = <T extends (...args: never[]) => void>(
+      map: Map<string, Set<T>>,
+      key: string,
+      fn: T,
+    ) => {
+      let set = map.get(key);
+      if (!set) {
+        set = new Set();
+        map.set(key, set);
+      }
+      set.add(fn);
+      return () => {
+        set?.delete(fn);
+        if (set && set.size === 0) map.delete(key);
+      };
+    };
+
     window.__PENPA_SHARED_HOST__ = {
+      async invokeCommand<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+        const { invoke } = await import('@tauri-apps/api/core');
+        return invoke<T>(cmd, args);
+      },
+      isDebugBuild() {
+        return isDebugBuild;
+      },
+      getMd3Tokens() {
+        return getCurrentMd3Tokens();
+      },
+      getMonitors() {
+        return osMonitors.value;
+      },
+      subscribeMonitors(fn) {
+        sharedMonitorSubscribers.add(fn);
+        return () => {
+          sharedMonitorSubscribers.delete(fn);
+        };
+      },
+      getLatestWorldState() {
+        return latestWorldStateSnapshot ?? (multiMonitorActive.value ? buildWorldStateSnapshot() : null);
+      },
+      subscribeWorldState(fn) {
+        sharedWorldStateSubscribers.add(fn);
+        return () => {
+          sharedWorldStateSubscribers.delete(fn);
+        };
+      },
+      subscribeWorldGeometryDelta(fn) {
+        sharedWorldDeltaSubscribers.add(fn);
+        return () => {
+          sharedWorldDeltaSubscribers.delete(fn);
+        };
+      },
+      subscribeThemeTokens(fn) {
+        sharedThemeTokenSubscribers.add(fn);
+        return () => {
+          sharedThemeTokenSubscribers.delete(fn);
+        };
+      },
+      subscribeCursorPos(windowLabel, fn) {
+        return addKeyedSub(sharedCursorSubscribers, windowLabel, fn);
+      },
+      subscribeSafeArea(windowLabel, fn) {
+        return addKeyedSub(sharedSafeAreaSubscribers, windowLabel, fn);
+      },
+      subscribeSurfaceDragEnded(windowLabel, fn) {
+        return addKeyedSub(sharedSurfaceDragEndedSubscribers, windowLabel, fn);
+      },
+      subscribePenpaInput(windowLabel, fn) {
+        return addKeyedSub(sharedPenpaInputSubscribers, windowLabel, fn);
+      },
+      dispatchWorldCommand(cmd) {
+        handleWorldCommand(cmd);
+      },
       registerDockBridge(gridId: string, bridge: PenpaIframeBridge) {
         setGridBridge(gridId, bridge);
       },
@@ -4073,6 +4247,53 @@ onMounted(async () => {
           evaluateLockedHoverAt(ev.payload[0], ev.payload[1]);
         }
       });
+      unlistenChildOverlayCursor = await curWin.listen<[string, number, number]>(
+        'overlay-cursor-pos-for',
+        (ev) => {
+          if (!Array.isArray(ev.payload)) return;
+          const [lbl, x, y] = ev.payload;
+          const subs = sharedCursorSubscribers.get(lbl);
+          if (!subs) return;
+          for (const fn of subs) {
+            try {
+              fn(x, y);
+            } catch {
+              // ignore detached child window
+            }
+          }
+        },
+      );
+      unlistenChildSafeArea = await curWin.listen<[string, SafeAreaInsets]>(
+        'safe-area-insets-for',
+        (ev) => {
+          if (!Array.isArray(ev.payload)) return;
+          const [lbl, insets] = ev.payload;
+          const subs = sharedSafeAreaSubscribers.get(lbl);
+          if (!subs) return;
+          for (const fn of subs) {
+            try {
+              fn(insets);
+            } catch {
+              // ignore detached child window
+            }
+          }
+        },
+      );
+      unlistenChildSurfaceDragEnded = await curWin.listen<string>(
+        'surface-drag-ended-for',
+        (ev) => {
+          if (typeof ev.payload !== 'string') return;
+          const subs = sharedSurfaceDragEndedSubscribers.get(ev.payload);
+          if (!subs) return;
+          for (const fn of subs) {
+            try {
+              fn();
+            } catch {
+              // ignore detached child window
+            }
+          }
+        },
+      );
       unlistenGlobalDragCursor = await curWin.listen<[number, number]>(
         'overlay-global-cursor',
         (ev) => {
@@ -4166,6 +4387,12 @@ onBeforeUnmount(() => {
   cancelHoverHideTimer();
   unlistenOverlayCursor?.();
   unlistenOverlayCursor = null;
+  unlistenChildOverlayCursor?.();
+  unlistenChildOverlayCursor = null;
+  unlistenChildSafeArea?.();
+  unlistenChildSafeArea = null;
+  unlistenChildSurfaceDragEnded?.();
+  unlistenChildSurfaceDragEnded = null;
   unlistenGlobalDragCursor?.();
   unlistenGlobalDragCursor = null;
   unlistenCursorMonitor?.();
@@ -4181,6 +4408,14 @@ onBeforeUnmount(() => {
   delete window.__PENPA_SHARED_HOST__;
   sharedBridgeSubscribers.clear();
   sharedScreenStreamSubscribers.clear();
+  sharedMonitorSubscribers.clear();
+  sharedWorldStateSubscribers.clear();
+  sharedWorldDeltaSubscribers.clear();
+  sharedThemeTokenSubscribers.clear();
+  sharedCursorSubscribers.clear();
+  sharedSafeAreaSubscribers.clear();
+  sharedSurfaceDragEndedSubscribers.clear();
+  sharedPenpaInputSubscribers.clear();
   openedViewportWindows.clear();
   openedDockWindows.clear();
   delete window.__PENPAANYWHERE_TOGGLE_DEVTOOLS__;

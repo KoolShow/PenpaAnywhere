@@ -87,11 +87,26 @@ export function supportsOsDynamicColor(platform: RuntimePlatform): boolean {
   return platform === 'tauri' || platform === 'android-overlay' || platform === 'android-app';
 }
 
+function getLinkedOpenerHost() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const op = window.opener as Window | null;
+    if (op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__) {
+      return op.__PENPA_SHARED_HOST__;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export async function setOsWindowTheme(
   mode: 'auto' | 'dark' | 'light',
   dark: boolean,
 ): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
+  // Linked child windows (`overlay-*` / `dock-*`) are always transparent; only `main` updates OS window theme
+  if (getLinkedOpenerHost()) return;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('set_window_theme', { mode, dark });
@@ -142,12 +157,22 @@ export async function openExternalLink(url: string): Promise<void> {
   if (!isAllowedExternalHttpUrl(trimmed)) return;
   const platform = detectPlatform();
   if (platform === 'tauri') {
-    try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('open_external_url', { url: trimmed });
-      return;
-    } catch {
-      // fall through
+    const openerHost = getLinkedOpenerHost();
+    if (openerHost) {
+      try {
+        await openerHost.invokeCommand('open_external_url', { url: trimmed });
+        return;
+      } catch {
+        // fall through
+      }
+    } else {
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        await invoke('open_external_url', { url: trimmed });
+        return;
+      } catch {
+        // fall through
+      }
     }
   } else if (platform === 'android-overlay' || platform === 'android-app') {
     try {
@@ -301,6 +326,11 @@ export async function getIsDebugBuild(): Promise<boolean> {
   if (cachedDebugBuild !== null) return cachedDebugBuild;
   const platform = detectPlatform();
   if (platform === 'tauri') {
+    const openerHost = getLinkedOpenerHost();
+    if (openerHost) {
+      cachedDebugBuild = Boolean(openerHost.isDebugBuild());
+      return cachedDebugBuild;
+    }
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       cachedDebugBuild = Boolean(await invoke<boolean>('is_debug_build'));
@@ -323,11 +353,19 @@ export async function getIsDebugBuild(): Promise<boolean> {
   return cachedDebugBuild;
 }
 
-export async function toggleOsDevtools(): Promise<boolean> {
+export async function toggleOsDevtools(targetLabel?: string): Promise<boolean> {
   if (detectPlatform() !== 'tauri') return false;
   try {
+    const openerHost = getLinkedOpenerHost();
+    if (openerHost) {
+      return Boolean(
+        await openerHost.invokeCommand<boolean>('toggle_devtools', {
+          targetLabel: targetLabel ?? null,
+        }),
+      );
+    }
     const { invoke } = await import('@tauri-apps/api/core');
-    return Boolean(await invoke<boolean>('toggle_devtools'));
+    return Boolean(await invoke<boolean>('toggle_devtools', { targetLabel: targetLabel ?? null }));
   } catch {
     return false;
   }

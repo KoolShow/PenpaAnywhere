@@ -8,6 +8,8 @@ import { messages } from '../core/i18n';
 import { openExternalLink, getInitialIsDebugBuild, getIsDebugBuild } from '../core/platform';
 import {
   endNativeSurfaceDrag,
+  getExpectedWindowLabel,
+  getOpenerSharedHost,
   getSharedMultiMonitorHost,
   parseCurrentWindowRole,
   pushGridFrameRgba,
@@ -26,6 +28,7 @@ import type {
 const roleInfo = parseCurrentWindowRole();
 const gridId = roleInfo.gridId || 'grid_primary';
 const surfaceId = roleInfo.surfaceId || `dock-${gridId}`;
+const myWindowLabel = getExpectedWindowLabel();
 
 const snapshot = ref<WorldStateSnapshot | null>(null);
 const bridgeRef = ref<PenpaIframeBridge | null>(null);
@@ -233,6 +236,9 @@ function handlePenpaInput(msg: PenpaInputMessage) {
 }
 
 async function syncInitialWindowPos() {
+  // Linked same-renderer windows use Rust-driven drag & position-preserving resize,
+  // avoiding child-side Tauri window IPC (critical on macOS WKWebView).
+  if (getOpenerSharedHost()) return;
   try {
     const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
     const win = getCurrentWebviewWindow();
@@ -306,6 +312,41 @@ onMounted(async () => {
   window.__PENPAANYWHERE_PREVIEW_IMAGE__ = (dataUrl: string, filename: string, mimeType: string) => {
     sendCmd({ type: 'dock-preview-image', dataUrl, filename, mimeType });
   };
+
+  const openerHost = getOpenerSharedHost();
+  if (openerHost) {
+    unlisteners.push(
+      openerHost.subscribeWorldState((snap) => {
+        snapshot.value = snap;
+      }),
+    );
+    unlisteners.push(
+      openerHost.subscribePenpaInput(myWindowLabel, (msg) => {
+        handlePenpaInput(msg);
+      }),
+    );
+    unlisteners.push(
+      openerHost.subscribeThemeTokens((tokens) => {
+        const rootStyle = document.documentElement.style;
+        for (const [k, v] of Object.entries(tokens)) {
+          rootStyle.setProperty(k, v);
+        }
+        bridgeRef.value?.setMd3Tokens?.(tokens);
+      }),
+    );
+    unlisteners.push(
+      openerHost.subscribeSurfaceDragEnded(myWindowLabel, () => {
+        // Drag state already finalized in Rust
+      }),
+    );
+    const initialSnap = openerHost.getLatestWorldState();
+    if (initialSnap) {
+      snapshot.value = initialSnap;
+    } else {
+      sendCmd({ type: 'request-snapshot', fromLabel: myWindowLabel });
+    }
+    return;
+  }
 
   try {
     const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');

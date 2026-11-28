@@ -3,12 +3,20 @@ import type { PenpaIframeBridge } from './penpaBridge';
 import type { MonitorDescriptor } from './world';
 import type { ThemeMode } from './storage';
 import type { AppLocale } from './i18n';
+import type { SafeAreaInsets } from './safeArea';
+import type {
+  PenpaInputMessage,
+  WorldCommand,
+  WorldGeometryDelta,
+  WorldStateSnapshot,
+} from './worldSync';
 
 /**
  * Same-renderer shared host hub exposed by `main` (`window.__PENPA_SHARED_HOST__`).
  * Windows opened via `window.open()` + Tauri `on_new_window(NewWindowResponse::Create)`
  * share the exact same Chromium/WebKit renderer process & GPU context, enabling true
- * zero-copy `gl.texImage2D(liveCanvas)` and synchronous 0ms pointer dispatch across monitors!
+ * zero-copy `gl.texImage2D(liveCanvas)`, synchronous 0ms pointer/state dispatch, and
+ * macOS WKWebView IPC routing through `main`'s dedicated `WKUserContentController`!
  */
 export interface SharedBarPositionState {
   xRatio: number;
@@ -24,6 +32,20 @@ export interface SharedThemeLocaleState {
 }
 
 export interface SharedMultiMonitorHost {
+  invokeCommand<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  isDebugBuild(): boolean;
+  getMd3Tokens(): Record<string, string>;
+  getMonitors(): MonitorDescriptor[];
+  subscribeMonitors(fn: (monitors: MonitorDescriptor[]) => void): () => void;
+  getLatestWorldState(): WorldStateSnapshot | null;
+  subscribeWorldState(fn: (snap: WorldStateSnapshot) => void): () => void;
+  subscribeWorldGeometryDelta(fn: (delta: WorldGeometryDelta) => void): () => void;
+  subscribeThemeTokens(fn: (tokens: Record<string, string>) => void): () => void;
+  subscribeCursorPos(windowLabel: string, fn: (x: number, y: number) => void): () => void;
+  subscribeSafeArea(windowLabel: string, fn: (insets: SafeAreaInsets) => void): () => void;
+  subscribeSurfaceDragEnded(windowLabel: string, fn: () => void): () => void;
+  subscribePenpaInput(windowLabel: string, fn: (msg: PenpaInputMessage) => void): () => void;
+  dispatchWorldCommand(cmd: WorldCommand): void;
   registerDockBridge(gridId: string, bridge: PenpaIframeBridge): void;
   unregisterDockBridge(gridId: string): void;
   getDockBridge(gridId: string): PenpaIframeBridge | null;
@@ -43,17 +65,68 @@ declare global {
   }
 }
 
-export function getSharedMultiMonitorHost(): SharedMultiMonitorHost | null {
+/**
+ * Returns `main`'s SharedMultiMonitorHost ONLY when the current window is a same-renderer
+ * linked child window (`overlay-*` / `dock-*`) opened via `window.open()`.
+ * Returns `null` inside `main` itself and on Web / Android.
+ */
+export function getOpenerSharedHost(): SharedMultiMonitorHost | null {
   if (typeof window === 'undefined') return null;
   try {
     const opener = window.opener as Window | null;
-    if (opener && !opener.closed && opener.__PENPA_SHARED_HOST__) {
+    if (opener && opener !== window && !opener.closed && opener.__PENPA_SHARED_HOST__) {
       return opener.__PENPA_SHARED_HOST__;
     }
   } catch {
     // cross-origin or detached opener
   }
-  return window.__PENPA_SHARED_HOST__ ?? null;
+  return null;
+}
+
+export function getSharedMultiMonitorHost(): SharedMultiMonitorHost | null {
+  if (typeof window === 'undefined') return null;
+  return getOpenerSharedHost() ?? window.__PENPA_SHARED_HOST__ ?? null;
+}
+
+/**
+ * Deterministic Tauri window label for the current window derived from URL query params.
+ * Essential on macOS WKWebView where `window.open()` + `NewWindowResponse::Create` shares
+ * `main`'s `WKUserContentController` (making `getCurrentWebview().label` report `"main"`).
+ */
+export function getExpectedWindowLabel(): string {
+  const info = parseCurrentWindowRole();
+  const sanitize = (raw: string) => raw.replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
+  if (info.role === 'viewport' && info.monitorId) {
+    return `overlay-${sanitize(info.monitorId)}`;
+  }
+  if (info.role === 'dock') {
+    const sid = info.surfaceId || (info.gridId ? `dock-${info.gridId}` : 'dock-default');
+    const clean = sanitize(sid);
+    return clean.startsWith('dock-') || clean.startsWith('surface-') ? clean : `surface-${clean}`;
+  }
+  if (info.role === 'surface' && info.surfaceId) {
+    const clean = sanitize(info.surfaceId);
+    return clean.startsWith('dock-') || clean.startsWith('surface-') ? clean : `surface-${clean}`;
+  }
+  return 'main';
+}
+
+/**
+ * Invokes a Tauri command safely from EITHER `main` OR any same-renderer linked child window.
+ * Inside a linked child window (`overlay-*` / `dock-*`), routes `invoke()` through `main`'s
+ * JS context so Tauri's IPC callback ALWAYS resolves in `main`'s `WKUserContentController`
+ * on macOS (eliminating all `Couldn't find callback id` warnings and stuck promises).
+ */
+export async function invokeTauri<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const openerHost = getOpenerSharedHost();
+  if (openerHost) {
+    return openerHost.invokeCommand<T>(cmd, args);
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke<T>(cmd, args);
 }
 
 export function openLinkedWindow(urlQuery: string, windowName: string): Window | null {
@@ -127,9 +200,12 @@ export function parseCurrentWindowRole(): ParsedWindowRole {
 
 export async function getOsMonitors(): Promise<MonitorDescriptor[]> {
   if (detectPlatform() !== 'tauri') return [];
+  const openerHost = getOpenerSharedHost();
+  if (openerHost) {
+    return openerHost.getMonitors();
+  }
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    return await invoke<MonitorDescriptor[]>('get_monitors');
+    return await invokeTauri<MonitorDescriptor[]>('get_monitors');
   } catch (err) {
     console.warn('[PenpaAnywhere] get_monitors failed:', err);
     return [];
@@ -139,19 +215,28 @@ export async function getOsMonitors(): Promise<MonitorDescriptor[]> {
 export async function setOsMultiMonitorEnabled(enabled: boolean): Promise<MonitorDescriptor[]> {
   if (detectPlatform() !== 'tauri') return [];
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    return await invoke<MonitorDescriptor[]>('set_multi_monitor_enabled', { enabled });
+    return await invokeTauri<MonitorDescriptor[]>('set_multi_monitor_enabled', { enabled });
   } catch (err) {
     console.warn('[PenpaAnywhere] set_multi_monitor_enabled failed:', err);
     return [];
   }
 }
 
-export async function notifyOsViewportReady(): Promise<void> {
+export async function notifyOsViewportReady(targetLabel?: string): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('viewport_ready');
+    await invokeTauri('viewport_ready', {
+      targetLabel: targetLabel ?? getExpectedWindowLabel(),
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function focusOsWindow(label: string): Promise<void> {
+  if (detectPlatform() !== 'tauri') return;
+  try {
+    await invokeTauri('focus_window', { label });
   } catch {
     // non-fatal
   }
@@ -193,8 +278,7 @@ export async function setNativeSurfaceBounds(params: {
 }): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_surface_bounds', {
+    await invokeTauri('set_surface_bounds', {
       surfaceId: params.surfaceId,
       physX: typeof params.physX === 'number' ? Math.round(params.physX) : null,
       physY: typeof params.physY === 'number' ? Math.round(params.physY) : null,
@@ -291,8 +375,13 @@ export async function getAllGridFrameMetas(): Promise<GridFrameMeta[]> {
   }
 }
 
-export async function relayWorldCommand(payload: unknown): Promise<void> {
+export async function relayWorldCommand(payload: WorldCommand): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
+  const openerHost = getOpenerSharedHost();
+  if (openerHost) {
+    openerHost.dispatchWorldCommand(payload);
+    return;
+  }
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     await invoke('relay_world_command', { payload });
@@ -346,8 +435,7 @@ export async function startNativeSurfaceDrag(
 ): Promise<boolean> {
   if (detectPlatform() !== 'tauri') return false;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    return await invoke<boolean>('start_surface_drag', { surfaceId, logicalW, logicalH });
+    return await invokeTauri<boolean>('start_surface_drag', { surfaceId, logicalW, logicalH });
   } catch {
     return false;
   }
@@ -356,8 +444,7 @@ export async function startNativeSurfaceDrag(
 export async function endNativeSurfaceDrag(): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('end_surface_drag');
+    await invokeTauri('end_surface_drag');
   } catch {
     // non-fatal
   }

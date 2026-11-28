@@ -4,6 +4,15 @@ let activeDragCount = 0;
 
 function syncNativeDragActive(active: boolean) {
   if (detectPlatform() !== 'tauri') return;
+  try {
+    const op = window.opener as Window | null;
+    if (op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__) {
+      void op.__PENPA_SHARED_HOST__.invokeCommand('set_drag_active', { active }).catch(() => {});
+      return;
+    }
+  } catch {
+    // ignore cross-origin
+  }
   void import('@tauri-apps/api/core')
     .then(({ invoke }) => invoke('set_drag_active', { active }))
     .catch(() => {});

@@ -109,6 +109,39 @@ export function initSafeAreaBridge(): void {
   // 2. Tauri Desktop (Windows / macOS): read work-area taskbar/dock insets & subscribe to updates
   if (window.__TAURI_INTERNALS__) {
     void (async () => {
+      // Inside a same-renderer linked child window (`overlay-*`), route IPC & events through
+      // `main`'s SharedMultiMonitorHost (critical on macOS WKWebView where `wry` shares `main`'s
+      // WKUserContentController and skips child IPC handlers).
+      const opener = (() => {
+        try {
+          const op = window.opener as Window | null;
+          return op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__
+            ? op.__PENPA_SHARED_HOST__
+            : null;
+        } catch {
+          return null;
+        }
+      })();
+      if (opener) {
+        const params = new URLSearchParams(window.location.search);
+        const rawMon = params.get('monitorId') || 'default';
+        const myLabel = `overlay-${rawMon.replace(/[^a-zA-Z0-9_-]/g, '') || 'default'}`;
+        opener.subscribeSafeArea(myLabel, (insets) => {
+          applySafeAreaInsets(insets, true);
+        });
+        try {
+          const initial = await opener.invokeCommand<SafeAreaInsets>('get_safe_area_insets', {
+            targetLabel: myLabel,
+          });
+          if (initial) {
+            applySafeAreaInsets(initial, true);
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       try {
         const { invoke } = await import('@tauri-apps/api/core');
         const initial = await invoke<SafeAreaInsets>('get_safe_area_insets');
