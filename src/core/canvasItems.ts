@@ -451,17 +451,26 @@ export function computeInitialItemWorldRect(
   const safeH = Math.max(120, viewportH - safeTop - safeBottom);
   const z = viewport.zoom || 1;
 
-  const { w, h } = clampSizeProportional(nw, nh, viewportW, viewportH, z);
+  const { w, h } = clampSizeProportional(nw, nh, safeW, safeH, z);
 
-  const cascade = (existingCount % 6) * (24 / z);
-  const centerVp = {
-    x: safeLeft + safeW * 0.56,
-    y: safeTop + safeH * 0.52,
+  const cascadeVp = (existingCount % 6) * 24;
+  const pad = 8;
+  const vpW = w * z;
+  const vpH = h * z;
+  const rawLeft = safeLeft + safeW * 0.56 - vpW * 0.5 + cascadeVp;
+  const rawTop = safeTop + safeH * 0.52 - vpH * 0.5 + cascadeVp;
+  const minLeft = safeLeft + pad;
+  const maxLeft = Math.max(minLeft, viewportW - safeRight - pad - vpW);
+  const minTop = safeTop + pad;
+  const maxTop = Math.max(minTop, viewportH - safeBottom - pad - vpH);
+  const clampedVpTopLeft = {
+    x: vpW <= safeW - pad * 2 ? Math.max(minLeft, Math.min(maxLeft, rawLeft)) : safeLeft + (safeW - vpW) * 0.5,
+    y: vpH <= safeH - pad * 2 ? Math.max(minTop, Math.min(maxTop, rawTop)) : safeTop + (safeH - vpH) * 0.5,
   };
-  const centerWorld = viewportToWorld(centerVp, viewport);
+  const topLeftWorld = viewportToWorld(clampedVpTopLeft, viewport);
   return {
-    x: Math.round(centerWorld.x - w * 0.5 + cascade),
-    y: Math.round(centerWorld.y - h * 0.5 + cascade),
+    x: Math.round(topLeftWorld.x),
+    y: Math.round(topLeftWorld.y),
     w,
     h,
   };
@@ -591,6 +600,13 @@ export function createCropDraft(
   };
 }
 
+export interface SafeAreaInsetsData {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 /**
  * Reset any element's world-space size back to its natural dimensions scaled by current crop,
  * proportionally clamped to [1in, 50%vw/vh] (or 50%vw/vh if empty), clamping its center into the
@@ -603,39 +619,167 @@ export function resetElementSizeCorners(
   viewport: WorldViewportTransform,
   viewportW: number,
   viewportH: number,
-  safeInsets: { top: number; right: number; bottom: number; left: number },
+  safeInsets: SafeAreaInsetsData,
 ): [Point2D, Point2D, Point2D, Point2D] {
   const bbox = quadToBoundingRect(el.corners, MIN_ITEM_WORLD_SIZE);
   const worldCenter = { x: bbox.x + bbox.w * 0.5, y: bbox.y + bbox.h * 0.5 };
   const vpCenter = worldToViewport(worldCenter, viewport);
-  const pad = 24;
-  const minVpX = safeInsets.left + pad;
-  const maxVpX = Math.max(minVpX, viewportW - safeInsets.right - pad);
-  const minVpY = safeInsets.top + pad;
-  const maxVpY = Math.max(minVpY, viewportH - safeInsets.bottom - pad);
-  const clampedCenter = viewportToWorld(
-    {
-      x: Math.max(minVpX, Math.min(maxVpX, vpCenter.x)),
-      y: Math.max(minVpY, Math.min(maxVpY, vpCenter.y)),
-    },
-    viewport,
-  );
+  const safeW = Math.max(120, viewportW - safeInsets.left - safeInsets.right);
+  const safeH = Math.max(120, viewportH - safeInsets.top - safeInsets.bottom);
+  const z = viewport.zoom || 1;
 
   const cw = Math.max(MIN_CROP_SPAN, el.crop.right - el.crop.left);
   const ch = Math.max(MIN_CROP_SPAN, el.crop.bottom - el.crop.top);
   const { w, h } = clampSizeProportional(
     Math.max(1, naturalW) * cw,
     Math.max(1, naturalH) * ch,
-    viewportW,
-    viewportH,
-    viewport.zoom || 1,
+    safeW,
+    safeH,
+    z,
   );
+
+  const pad = 8;
+  const vpW = w * z;
+  const vpH = h * z;
+  const minX = safeInsets.left + pad;
+  const maxX = Math.max(minX, viewportW - safeInsets.right - pad - vpW);
+  const minY = safeInsets.top + pad;
+  const maxY = Math.max(minY, viewportH - safeInsets.bottom - pad - vpH);
+  const clampedTopLeftVp = {
+    x: vpW <= safeW - pad * 2
+      ? Math.max(minX, Math.min(maxX, vpCenter.x - vpW * 0.5))
+      : safeInsets.left + (safeW - vpW) * 0.5,
+    y: vpH <= safeH - pad * 2
+      ? Math.max(minY, Math.min(maxY, vpCenter.y - vpH * 0.5))
+      : safeInsets.top + (safeH - vpH) * 0.5,
+  };
+  const topLeftWorld = viewportToWorld(clampedTopLeftVp, viewport);
   return rectToQuad({
-    x: clampedCenter.x - w * 0.5,
-    y: clampedCenter.y - h * 0.5,
+    x: topLeftWorld.x,
+    y: topLeftWorld.y,
     w,
     h,
   });
+}
+
+/**
+ * Reset a Group target as ONE whole unit ("组合视为整体"):
+ * preserves relative offsets & proportions among all descendant leaves while restoring
+ * geometric-mean natural scale and shifting the group bounding box safely inside viewport insets.
+ */
+export function resetGroupTargetCorners(
+  group: GroupSelectionTarget,
+  naturalSizeByGridId: ReadonlyMap<string, { w: number; h: number }>,
+  viewport: WorldViewportTransform,
+  viewportW: number,
+  viewportH: number,
+  safeInsets: SafeAreaInsetsData,
+): Map<string, [Point2D, Point2D, Point2D, Point2D]> {
+  const out = new Map<string, [Point2D, Point2D, Point2D, Point2D]>();
+  if (group.members.length === 0) return out;
+
+  const groupRect = quadToBoundingRect(group.corners, MIN_ITEM_WORLD_SIZE);
+  const oldCenter = {
+    x: groupRect.x + groupRect.w * 0.5,
+    y: groupRect.y + groupRect.h * 0.5,
+  };
+  const safeW = Math.max(120, viewportW - safeInsets.left - safeInsets.right);
+  const safeH = Math.max(120, viewportH - safeInsets.top - safeInsets.bottom);
+  const z = viewport.zoom || 1;
+
+  // Geometric mean scale ratio across members comparing clamped ideal size vs current bbox diagonal
+  let logRatioSum = 0;
+  let ratioCount = 0;
+  for (const m of group.members) {
+    const cw = Math.max(MIN_CROP_SPAN, m.crop.right - m.crop.left);
+    const ch = Math.max(MIN_CROP_SPAN, m.crop.bottom - m.crop.top);
+    let natW = 440;
+    let natH = 440;
+    if (m.kind === 'grid') {
+      const gb = naturalSizeByGridId.get(m.id);
+      if (gb && gb.w > 16 && gb.h > 16) {
+        natW = gb.w;
+        natH = gb.h;
+      }
+    } else {
+      natW = m.naturalW;
+      natH = m.naturalH;
+    }
+    const ideal = clampSizeProportional(
+      Math.max(1, natW) * cw,
+      Math.max(1, natH) * ch,
+      safeW,
+      safeH,
+      z,
+    );
+    const curBox = quadToBoundingRect(m.corners, 1);
+    const idealDiag = Math.hypot(ideal.w, ideal.h);
+    const curDiag = Math.max(1, Math.hypot(curBox.w, curBox.h));
+    if (idealDiag > 0 && curDiag > 0) {
+      logRatioSum += Math.log(idealDiag / curDiag);
+      ratioCount++;
+    }
+  }
+
+  let scale = ratioCount > 0 ? Math.exp(logRatioSum / ratioCount) : 1;
+  if (!Number.isFinite(scale) || scale <= 0) scale = 1;
+
+  const pad = 8;
+  const maxWorldW = Math.max(MIN_ITEM_WORLD_SIZE, (safeW - pad * 2) / z);
+  const maxWorldH = Math.max(MIN_ITEM_WORLD_SIZE, (safeH - pad * 2) / z);
+  const curW = Math.max(1, groupRect.w);
+  const curH = Math.max(1, groupRect.h);
+  const maxScale = Math.min(maxWorldW / curW, maxWorldH / curH);
+  const minScale = Math.min(maxScale, Math.max(MIN_ITEM_WORLD_SIZE / curW, MIN_ITEM_WORLD_SIZE / curH));
+  scale = Math.max(minScale, Math.min(maxScale, scale));
+
+  const targetW = curW * scale;
+  const targetH = curH * scale;
+  const vpW = targetW * z;
+  const vpH = targetH * z;
+  const vpCenter = worldToViewport(oldCenter, viewport);
+
+  const minX = safeInsets.left + pad;
+  const maxX = Math.max(minX, viewportW - safeInsets.right - pad - vpW);
+  const minY = safeInsets.top + pad;
+  const maxY = Math.max(minY, viewportH - safeInsets.bottom - pad - vpH);
+  const clampedTopLeftVp = {
+    x:
+      vpW <= safeW - pad * 2
+        ? Math.max(minX, Math.min(maxX, vpCenter.x - vpW * 0.5))
+        : safeInsets.left + (safeW - vpW) * 0.5,
+    y:
+      vpH <= safeH - pad * 2
+        ? Math.max(minY, Math.min(maxY, vpCenter.y - vpH * 0.5))
+        : safeInsets.top + (safeH - vpH) * 0.5,
+  };
+  const topLeftWorld = viewportToWorld(clampedTopLeftVp, viewport);
+  const nextCenter = {
+    x: topLeftWorld.x + targetW * 0.5,
+    y: topLeftWorld.y + targetH * 0.5,
+  };
+
+  for (const m of group.members) {
+    out.set(m.id, [
+      {
+        x: nextCenter.x + (m.corners[0].x - oldCenter.x) * scale,
+        y: nextCenter.y + (m.corners[0].y - oldCenter.y) * scale,
+      },
+      {
+        x: nextCenter.x + (m.corners[1].x - oldCenter.x) * scale,
+        y: nextCenter.y + (m.corners[1].y - oldCenter.y) * scale,
+      },
+      {
+        x: nextCenter.x + (m.corners[2].x - oldCenter.x) * scale,
+        y: nextCenter.y + (m.corners[2].y - oldCenter.y) * scale,
+      },
+      {
+        x: nextCenter.x + (m.corners[3].x - oldCenter.x) * scale,
+        y: nextCenter.y + (m.corners[3].y - oldCenter.y) * scale,
+      },
+    ]);
+  }
+  return out;
 }
 
 /**
