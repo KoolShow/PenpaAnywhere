@@ -513,7 +513,6 @@ onBeforeUnmount(() => {
             <div class="ac-setting-row ac-row-gap-top">
               <div>
                 <div class="ac-setting-label">{{ messages.settings.hotkeysLabel }}</div>
-                <div class="ac-setting-desc">{{ messages.settings.hotkeysDesc }}</div>
               </div>
               <button
                 type="button"
