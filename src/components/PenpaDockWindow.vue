@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { getPenpaBridge, type PenpaIframeBridge } from '../core/penpaBridge';
-import type { BlendRenderMode } from '../core/webglOverlay';
+import { resolveEffectiveBlendMode, type BlendRenderMode } from '../core/webglOverlay';
 import type { WorkspaceMode } from '../core/world';
 import type { UnavailableReasonKey } from './ControlBar.vue';
 import type { PersistedDockState } from '../core/storage';
@@ -23,6 +23,7 @@ const props = defineProps<{
   isFocusedDock: boolean;
   linkedHighlight?: boolean;
   backdropMode: WorkspaceMode;
+  fullCanvasEnabled: boolean;
   blendMode: BlendRenderMode;
   boardOpacity: number;
   enhanceOpacity: boolean;
@@ -48,11 +49,23 @@ const emit = defineEmits<{
 const dockEl = ref<HTMLElement | null>(null);
 const iframeEl = ref<HTMLIFrameElement | null>(null);
 const titleInputEl = ref<HTMLInputElement | null>(null);
+const renderBarEl = ref<HTMLElement | null>(null);
+const renderToggleBtnEl = ref<HTMLButtonElement | null>(null);
+const blendTriggerBtnEl = ref<HTMLButtonElement | null>(null);
 const editingTitle = ref(false);
 const titleDraft = ref('');
+let titleReturnEl: HTMLElement | null = null;
 
-function startTitleRename() {
+function restoreTitleFocus(el: HTMLElement | null) {
+  if (!el || !el.isConnected) return;
+  void nextTick(() => {
+    el.focus();
+  });
+}
+
+function startTitleRename(returnEl?: HTMLElement | null) {
   if (editingTitle.value) return;
+  titleReturnEl = returnEl ?? (document.activeElement as HTMLElement | null);
   closeRenderBarMenus();
   editingTitle.value = true;
   titleDraft.value = props.label || props.title || '';
@@ -65,18 +78,107 @@ function startTitleRename() {
   });
 }
 
-function commitTitleRename() {
+function commitTitleRename(restoreFocus = false) {
   if (!editingTitle.value) return;
   const trimmed = titleDraft.value.trim();
+  const returnEl = titleReturnEl;
   editingTitle.value = false;
+  titleReturnEl = null;
   setAndroidKeyboardFocusable(false);
   emit('rename', trimmed);
+  if (restoreFocus) restoreTitleFocus(returnEl);
 }
 
-function cancelTitleRename() {
+function cancelTitleRename(restoreFocus = false) {
   if (!editingTitle.value) return;
+  const returnEl = titleReturnEl;
   editingTitle.value = false;
+  titleReturnEl = null;
   setAndroidKeyboardFocusable(false);
+  if (restoreFocus) restoreTitleFocus(returnEl);
+}
+
+function moveDockBy(dx: number, dy: number) {
+  const safe = safeAreaInsets.value;
+  const minX = safe.left + 4;
+  const minY = safe.top + 4;
+  const curW = collapsed.value ? collapsedW.value : size.value.w;
+  const maxX = Math.max(minX, window.innerWidth - safe.right - Math.min(curW, 100));
+  const maxY = Math.max(minY, window.innerHeight - safe.bottom - (collapsedH.value + 4));
+  pos.value.x = Math.max(minX, Math.min(maxX, pos.value.x + dx));
+  pos.value.y = Math.max(minY, Math.min(maxY, pos.value.y + dy));
+  userPositioned = true;
+  persistDockState();
+  emitBounds();
+}
+
+function resizeDockBy(dw: number, dh: number) {
+  const safe = safeAreaInsets.value;
+  const maxW = Math.max(260, window.innerWidth - safe.right - pos.value.x - 4);
+  const maxH = Math.max(160, window.innerHeight - safe.bottom - pos.value.y - 4);
+  size.value.w = Math.max(260, Math.min(maxW, size.value.w + dw));
+  size.value.h = Math.max(160, Math.min(maxH, size.value.h + dh));
+  userPositioned = true;
+  persistDockState();
+  emitBounds();
+}
+
+function onDockTitleKeyDown(e: KeyboardEvent) {
+  if (editingTitle.value) return;
+  if (e.key === 'F2') {
+    e.preventDefault();
+    startTitleRename(e.currentTarget as HTMLElement);
+    return;
+  }
+  const step = e.shiftKey ? 48 : 12;
+  switch (e.key) {
+    case 'ArrowLeft':
+      e.preventDefault();
+      e.stopPropagation();
+      moveDockBy(-step, 0);
+      return;
+    case 'ArrowRight':
+      e.preventDefault();
+      e.stopPropagation();
+      moveDockBy(step, 0);
+      return;
+    case 'ArrowUp':
+      e.preventDefault();
+      e.stopPropagation();
+      moveDockBy(0, -step);
+      return;
+    case 'ArrowDown':
+      e.preventDefault();
+      e.stopPropagation();
+      moveDockBy(0, step);
+      return;
+  }
+}
+
+function onResizeHandleKeyDown(e: KeyboardEvent) {
+  const step = e.shiftKey ? 48 : 12;
+  switch (e.key) {
+    case 'ArrowLeft':
+      e.preventDefault();
+      e.stopPropagation();
+      resizeDockBy(-step, 0);
+      return;
+    case 'ArrowRight':
+      e.preventDefault();
+      e.stopPropagation();
+      resizeDockBy(step, 0);
+      return;
+    case 'ArrowUp':
+      e.preventDefault();
+      e.stopPropagation();
+      resizeDockBy(0, -step);
+      return;
+    case 'ArrowDown':
+      e.preventDefault();
+      e.stopPropagation();
+      resizeDockBy(0, step);
+      return;
+  }
 }
 
 const blendMenuOpen = ref(false);
@@ -84,6 +186,7 @@ const headerHovered = ref(false);
 const renderBarHovered = ref(false);
 const renderBarHoverHold = ref(false);
 const renderBarInteracting = ref(false);
+const renderBarFocusWithin = ref(false);
 const touchRenderBarPinned = ref(false);
 const dockHovered = ref(false);
 let hoverCloseTimer = 0;
@@ -171,15 +274,52 @@ function closeRenderBarMenus() {
   renderBarHovered.value = false;
   renderBarHoverHold.value = false;
   renderBarInteracting.value = false;
+  renderBarFocusWithin.value = false;
   touchRenderBarPinned.value = false;
   blendMenuOpen.value = false;
 }
 
+function toggleRenderBarPinned() {
+  const next = !touchRenderBarPinned.value;
+  if (!next) {
+    closeRenderBarMenus();
+  } else {
+    cancelHoverClose();
+    touchRenderBarPinned.value = true;
+  }
+}
+
+function onRenderBarFocusIn() {
+  cancelHoverClose();
+  renderBarFocusWithin.value = true;
+}
+
+function onRenderBarFocusOut(e: FocusEvent) {
+  const nextTarget = e.relatedTarget as Node | null;
+  if (nextTarget && renderBarEl.value?.contains(nextTarget)) return;
+  renderBarFocusWithin.value = false;
+}
+
+function onRenderBarKeyDown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return;
+  if (blendMenuOpen.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    blendMenuOpen.value = false;
+    void nextTick(() => blendTriggerBtnEl.value?.focus());
+  } else if (renderBarOpen.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    closeRenderBarMenus();
+    void nextTick(() => renderToggleBtnEl.value?.focus());
+  }
+}
+
 const blendOptions = computed<Array<{ value: BlendRenderMode; label: string; unavailable: boolean }>>(() => {
-  const isOverlay = props.backdropMode === 'overlay';
+  const multiplyUnavailable = !props.fullCanvasEnabled;
   return [
-    { value: 'multiply', label: messages.value.bar.blendMultiply, unavailable: isOverlay },
-    { value: 'multiply-inv', label: messages.value.bar.blendMultiplyInv, unavailable: isOverlay },
+    { value: 'multiply', label: messages.value.bar.blendMultiply, unavailable: multiplyUnavailable },
+    { value: 'multiply-inv', label: messages.value.bar.blendMultiplyInv, unavailable: multiplyUnavailable },
     { value: 'alpha-luma', label: messages.value.bar.blendAlphaLuma, unavailable: false },
     { value: 'alpha-luma-inv', label: messages.value.bar.blendAlphaLumaInv, unavailable: false },
     { value: 'alpha-minrgb', label: messages.value.bar.blendAlphaMinRgb, unavailable: false },
@@ -191,8 +331,12 @@ const visibleBlendOptions = computed(() =>
   blendOptions.value.filter((opt) => !opt.unavailable || props.showUnavailableOptions),
 );
 
+const effectiveBlendMode = computed<BlendRenderMode>(() =>
+  resolveEffectiveBlendMode(props.blendMode, !props.fullCanvasEnabled),
+);
+
 const currentBlendLabel = computed(
-  () => blendOptions.value.find((o) => o.value === props.blendMode)?.label ?? messages.value.bar.blendAlphaMinRgb,
+  () => blendOptions.value.find((o) => o.value === effectiveBlendMode.value)?.label ?? messages.value.bar.blendAlphaMinRgb,
 );
 
 function selectBlend(opt: { value: BlendRenderMode; unavailable: boolean }) {
@@ -210,7 +354,14 @@ function formatPercent(v: number): string {
 }
 
 const savedDock = props.initialDockState;
-const hasSavedDock = !!savedDock;
+const hasSavedPos =
+  typeof savedDock?.xRatio === 'number' &&
+  Number.isFinite(savedDock.xRatio) &&
+  typeof savedDock?.yRatio === 'number' &&
+  Number.isFinite(savedDock.yRatio);
+let userPositioned = hasSavedPos;
+let appliedSavedRatio = hasSavedPos && window.innerWidth > 1 && window.innerHeight > 1;
+let desktopDefaultApplied = !hasSavedPos && window.innerWidth >= 700;
 
 const collapsed = ref(savedDock?.collapsed ?? false);
 const readyState = ref(false);
@@ -225,6 +376,7 @@ const renderBarOpen = computed(
       renderBarHovered.value ||
       renderBarHoverHold.value ||
       renderBarInteracting.value ||
+      renderBarFocusWithin.value ||
       blendMenuOpen.value ||
       touchRenderBarPinned.value),
 );
@@ -238,6 +390,7 @@ const effectiveDockOpacity = computed(() => {
     isInteracting.value ||
     blendMenuOpen.value ||
     renderBarInteracting.value ||
+    renderBarFocusWithin.value ||
     touchRenderBarPinned.value
   ) {
     return 1;
@@ -249,16 +402,17 @@ const collapsedW = computed(() => Math.round(168 * (props.globalScale || 1)));
 const collapsedH = computed(() => Math.round(36 * (props.globalScale || 1)));
 
 const cascadeOffset = (props.dockIndex % 6) * 28;
+const initSafeDock = safeAreaInsets.value;
 // Default floating tool window size fits Penpa+ native 600px #buttons with zero layout distortion
 const pos = ref({
   x:
-    typeof savedDock?.xRatio === 'number'
-      ? Math.round(savedDock.xRatio * (window.innerWidth || 1280))
-      : 20 + cascadeOffset,
+    appliedSavedRatio && typeof savedDock?.xRatio === 'number'
+      ? Math.round(savedDock.xRatio * window.innerWidth)
+      : initSafeDock.left + 20 + cascadeOffset,
   y:
-    typeof savedDock?.yRatio === 'number'
-      ? Math.round(savedDock.yRatio * (window.innerHeight || 800))
-      : 64 + cascadeOffset,
+    appliedSavedRatio && typeof savedDock?.yRatio === 'number'
+      ? Math.round(savedDock.yRatio * window.innerHeight)
+      : initSafeDock.top + 64 + cascadeOffset,
 });
 const size = ref({
   w: typeof savedDock?.w === 'number' && savedDock.w >= 260 ? savedDock.w : 660,
@@ -266,8 +420,9 @@ const size = ref({
 });
 
 function persistDockState() {
-  const vw = Math.max(1, window.innerWidth);
-  const vh = Math.max(1, window.innerHeight);
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  if (vw <= 1 || vh <= 1) return;
   emit('dock-state-change', {
     xRatio: pos.value.x / vw,
     yRatio: pos.value.y / vh,
@@ -297,24 +452,42 @@ function emitBounds() {
 function clampPosition(isInitial = false) {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  if (vw <= 1 || vh <= 1) return;
+
+  if (hasSavedPos && !appliedSavedRatio) {
+    appliedSavedRatio = true;
+    if (typeof savedDock?.xRatio === 'number' && Number.isFinite(savedDock.xRatio)) {
+      pos.value.x = Math.round(savedDock.xRatio * vw);
+    }
+    if (typeof savedDock?.yRatio === 'number' && Number.isFinite(savedDock.yRatio)) {
+      pos.value.y = Math.round(savedDock.yRatio * vh);
+    }
+  }
+
   const safe = safeAreaInsets.value;
   const safeW = Math.max(240, vw - safe.left - safe.right);
   const safeH = Math.max(160, vh - safe.top - safe.bottom);
   const minX = safe.left + 4;
   const minY = safe.top + 4;
 
-  if (vw < 700 && isInitial && !hasSavedDock) {
+  if (vw < 700 && !userPositioned && (isInitial || !desktopDefaultApplied)) {
     size.value.w = Math.max(260, safeW - 12);
     size.value.h = Math.min(300, Math.round(safeH * 0.36));
     pos.value.x = safe.left + 6;
     pos.value.y = Math.max(minY + 56, vh - safe.bottom - size.value.h - 12);
   } else {
+    if (!hasSavedPos && !desktopDefaultApplied && !userPositioned) {
+      desktopDefaultApplied = true;
+      pos.value.x = safe.left + 20 + cascadeOffset;
+      pos.value.y = safe.top + 64 + cascadeOffset;
+    }
     const effectiveW = Math.min(size.value.w, Math.max(260, safeW - 12));
     const effectiveH = Math.min(size.value.h, Math.max(160, safeH - 48));
     size.value.w = effectiveW;
     size.value.h = effectiveH;
-    const maxX = Math.max(minX, vw - safe.right - Math.min(collapsed.value ? collapsedW.value : effectiveW, 100));
-    const maxY = Math.max(minY, vh - safe.bottom - 40);
+    const minKeepVisibleW = Math.min(collapsed.value ? collapsedW.value : effectiveW, 100);
+    const maxX = Math.max(minX, vw - safe.right - minKeepVisibleW);
+    const maxY = Math.max(minY, vh - safe.bottom - (collapsedH.value + 4));
     pos.value.x = Math.max(minX, Math.min(maxX, pos.value.x));
     pos.value.y = Math.max(minY, Math.min(maxY, pos.value.y));
   }
@@ -351,6 +524,7 @@ function finishDockDrag(persist: boolean) {
     touchRenderBarPinned.value = !touchRenderBarPinned.value;
     if (!touchRenderBarPinned.value) blendMenuOpen.value = false;
   } else if (persist && wasMoved) {
+    userPositioned = true;
     persistDockState();
   }
 }
@@ -417,7 +591,7 @@ function onDragMove(e: PointerEvent) {
   if (dragMode === 'move') {
     const curW = collapsed.value ? collapsedW.value : size.value.w;
     const maxX = Math.max(minX, window.innerWidth - safe.right - Math.min(curW, 100));
-    const maxY = Math.max(minY, window.innerHeight - safe.bottom - 40);
+    const maxY = Math.max(minY, window.innerHeight - safe.bottom - (collapsedH.value + 4));
     pos.value.x = Math.max(minX, Math.min(maxX, dragStart.origX + dx));
     pos.value.y = Math.max(minY, Math.min(maxY, dragStart.origY + dy));
   } else {
@@ -449,12 +623,13 @@ function onWindowDockBlur() {
 function toggleCollapsed() {
   collapsed.value = !collapsed.value;
   if (collapsed.value) closeRenderBarMenus();
-  emitBounds();
+  clampPosition(false);
   persistDockState();
 }
 
 function onIframeLoad() {
   if (pollTimer) window.clearInterval(pollTimer);
+  const pollStart = performance.now();
   pollTimer = window.setInterval(() => {
     const bridge = getPenpaBridge(iframeEl.value);
     if (bridge && bridge.isReady()) {
@@ -462,6 +637,12 @@ function onIframeLoad() {
       pollTimer = 0;
       readyState.value = true;
       emit('bridge-ready', bridge);
+      return;
+    }
+    if (performance.now() - pollStart > 30000) {
+      window.clearInterval(pollTimer);
+      pollTimer = 0;
+      console.warn(`[PenpaDockWindow] Timed out waiting for Penpa+ bridge ready (${props.gridId})`);
     }
   }, 100);
 }
@@ -489,6 +670,8 @@ onMounted(() => {
   window.addEventListener('pointercancel', onWindowRenderBarPointerEnd);
   window.addEventListener('blur', onWindowDockBlur);
   window.addEventListener('resize', onWindowResize);
+  window.visualViewport?.addEventListener('resize', onWindowResize);
+  window.screen?.orientation?.addEventListener?.('change', onWindowResize);
 });
 
 watch(
@@ -521,7 +704,20 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointercancel', onWindowRenderBarPointerEnd);
   window.removeEventListener('blur', onWindowDockBlur);
   window.removeEventListener('resize', onWindowResize);
+  window.visualViewport?.removeEventListener('resize', onWindowResize);
+  window.screen?.orientation?.removeEventListener?.('change', onWindowResize);
   if (pollTimer) window.clearInterval(pollTimer);
+});
+
+function restoreForWorkspace() {
+  collapsed.value = false;
+  closeRenderBarMenus();
+  clampPosition(false);
+  persistDockState();
+}
+
+defineExpose({
+  restoreForWorkspace,
 });
 </script>
 
@@ -551,7 +747,13 @@ onBeforeUnmount(() => {
       @pointerenter="onHeaderPointerEnter"
       @pointerleave="onHeaderPointerLeave"
     >
-      <div class="ac-dock-title" @dblclick.stop="startTitleRename">
+      <div
+        class="ac-dock-title"
+        tabindex="0"
+        :aria-label="`${title || 'Penpa+'} — ${messages.dock.windowHeaderAria}`"
+        @dblclick.stop="startTitleRename()"
+        @keydown="onDockTitleKeyDown"
+      >
         <span class="ac-dot" :class="{ ready: readyState }" />
         <input
           v-if="editingTitle"
@@ -559,27 +761,45 @@ onBeforeUnmount(() => {
           v-model="titleDraft"
           type="text"
           class="ac-dock-title-input"
+          :aria-label="messages.layers.renameLabel"
           @click.stop
           @pointerdown.stop
           @dblclick.stop
           @keydown.stop
-          @keydown.enter.prevent="commitTitleRename"
-          @keydown.esc.prevent="cancelTitleRename"
+          @keydown.enter.prevent="commitTitleRename(true)"
+          @keydown.esc.prevent="cancelTitleRename(true)"
           @focus="setAndroidKeyboardFocusable(true)"
-          @blur="commitTitleRename"
+          @blur="commitTitleRename(false)"
         />
         <span v-else class="ac-dock-title-text">{{ title || 'Penpa+' }}</span>
       </div>
       <div class="ac-dock-btns">
         <button
+          v-if="!collapsed"
+          ref="renderToggleBtnEl"
+          type="button"
+          class="ac-icon-btn xs"
+          :class="{ active: renderBarOpen }"
+          :title="messages.dock.renderSettingsTitle"
+          :aria-label="messages.dock.renderSettings"
+          :aria-expanded="renderBarOpen"
+          :aria-pressed="touchRenderBarPinned"
+          @click="toggleRenderBarPinned"
+        >
+          <MdIcon name="tune" :size="16" />
+        </button>
+        <button
+          type="button"
           class="ac-icon-btn xs"
           :title="collapsed ? messages.dock.expand : messages.dock.collapse"
           :aria-label="collapsed ? messages.dock.expand : messages.dock.collapse"
+          :aria-expanded="!collapsed"
           @click="toggleCollapsed"
         >
           <MdIcon :name="collapsed ? 'keyboard_arrow_down' : 'keyboard_arrow_up'" :size="18" />
         </button>
         <button
+          type="button"
           class="ac-icon-btn xs"
           :title="messages.dock.hide"
           :aria-label="messages.dock.hide"
@@ -593,18 +813,25 @@ onBeforeUnmount(() => {
     <!-- Per-grid render settings sub-bar (expands on title bar hover, floats over body with zero layout shift) -->
     <div
       v-if="!collapsed"
+      ref="renderBarEl"
       class="ac-dock-render-bar"
       :class="{ open: renderBarOpen }"
       :inert="!renderBarOpen"
       @pointerenter="onRenderBarPointerEnter"
       @pointerleave="onRenderBarPointerLeave"
       @pointerdown="onRenderBarPointerDown"
+      @focusin="onRenderBarFocusIn"
+      @focusout="onRenderBarFocusOut"
+      @keydown="onRenderBarKeyDown"
     >
       <div class="ac-dock-render-row">
         <button
+          ref="blendTriggerBtnEl"
+          type="button"
           class="ac-btn ac-dock-blend-btn"
           :class="{ active: blendMenuOpen }"
           :title="messages.dock.boardBlendTitle"
+          :aria-expanded="blendMenuOpen"
           @click="blendMenuOpen = !blendMenuOpen"
         >
           <MdIcon name="contrast" :size="15" />
@@ -650,8 +877,11 @@ onBeforeUnmount(() => {
         <button
           v-for="opt in visibleBlendOptions"
           :key="opt.value"
+          type="button"
           class="ac-btn"
-          :class="{ active: !opt.unavailable && blendMode === opt.value, unavailable: opt.unavailable }"
+          :class="{ active: !opt.unavailable && effectiveBlendMode === opt.value, unavailable: opt.unavailable }"
+          :aria-pressed="!opt.unavailable && effectiveBlendMode === opt.value"
+          :aria-disabled="opt.unavailable ? 'true' : undefined"
           @click="selectBlend(opt)"
         >
           {{ opt.label }}
@@ -663,6 +893,7 @@ onBeforeUnmount(() => {
       <iframe
         ref="iframeEl"
         src="./penpa-edit/index.html"
+        :title="title || 'Penpa+'"
         :data-grid-id="gridId"
         class="ac-penpa-iframe"
         :style="iframeStyle"
@@ -671,8 +902,12 @@ onBeforeUnmount(() => {
       <div
         v-if="!collapsed"
         class="ac-resize-handle"
+        tabindex="0"
+        role="button"
         :title="messages.dock.resizeTitle"
+        :aria-label="messages.dock.resizeHandleAria"
         @pointerdown="startResize"
+        @keydown.stop="onResizeHandleKeyDown"
       />
     </div>
   </section>
@@ -745,6 +980,12 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  border-radius: 6px;
+}
+
+.ac-dock-title:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 .ac-dock-title-text {
@@ -769,6 +1010,10 @@ onBeforeUnmount(() => {
   outline: none;
   user-select: text;
   -webkit-user-select: text;
+}
+
+.ac-dock-title-input:focus {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--md-sys-color-primary) 42%, transparent);
 }
 
 .ac-dot {
@@ -903,11 +1148,11 @@ onBeforeUnmount(() => {
   position: absolute;
   right: 0;
   bottom: 0;
-  width: 18px;
-  height: 18px;
+  width: 28px;
+  height: 28px;
   cursor: nwse-resize;
   touch-action: none;
-  background: linear-gradient(
+  background-image: linear-gradient(
     135deg,
     transparent 50%,
     var(--md-sys-color-primary) 50%,
@@ -916,6 +1161,15 @@ onBeforeUnmount(() => {
     transparent 78%,
     var(--md-sys-color-primary) 78%
   );
+  background-size: 18px 18px;
+  background-position: right bottom;
+  background-repeat: no-repeat;
   opacity: 0.85;
+}
+
+.ac-resize-handle:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
+  border-radius: 4px;
 }
 </style>

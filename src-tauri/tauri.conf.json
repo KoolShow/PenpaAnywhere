@@ -24,7 +24,8 @@
         "transparent": true,
         "alwaysOnTop": true,
         "shadow": false,
-        "skipTaskbar": false
+        "skipTaskbar": false,
+        "dragDropEnabled": false
       }
     ],
     "security": {

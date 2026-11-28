@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, toRef, watch } from 'vue';
 import { DEFAULT_PENPA_MD3_CSS } from '../core/defaultPenpaCss';
+import { trapModalTabKey, useModalFocus } from '../core/modalFocus';
 import HueRingPicker from './HueRingPicker.vue';
 import MdIcon from './MdIcon.vue';
 import MdSlider from './MdSlider.vue';
@@ -24,6 +25,7 @@ import {
 import type { ButtonDisplayMode, ThemeMode } from '../core/storage';
 import {
   currentLocale,
+  formatMessage,
   LOCALE_OPTIONS,
   messages,
   setLocale,
@@ -55,12 +57,13 @@ const emit = defineEmits<{
   (e: 'update:customCssEnabled', v: boolean): void;
   (e: 'update:customCss', v: string): void;
   (e: 'update:buttonDisplayMode', v: ButtonDisplayMode): void;
-  (e: 'update:globalScale', v: number): void;
   (e: 'update:penpaScale', v: number): void;
   (e: 'update:penpaBlurOpacity', v: number): void;
   (e: 'update:overlayFullCanvas', v: boolean): void;
   (e: 'update:showUnavailableOptions', v: boolean): void;
   (e: 'unavailable-click', key: UnavailableReasonKey): void;
+  (e: 'open-hotkeys'): void;
+  (e: 'open-global-scale'): void;
   (e: 'toggle-android-screenshot-composite', enabled: boolean): void;
   (e: 'request-android-all-files'): void;
 }>();
@@ -116,9 +119,12 @@ function handleOpenExternal(url: string) {
 const cssDraft = ref(props.customCss);
 const cssEditorHeight = ref(220);
 const cssResizing = ref(false);
+const dialogCardEl = ref<HTMLElement | null>(null);
 const overlayFullCanvasRowEl = ref<HTMLElement | null>(null);
 const flashingKey = ref<'overlayFullCanvas' | null>(null);
 let flashTimer = 0;
+
+useModalFocus(toRef(props, 'open'), dialogCardEl);
 
 function clearHighlightFlash() {
   if (flashTimer) {
@@ -196,7 +202,9 @@ function startCssResize(e: PointerEvent) {
 function onCssResizeMove(e: PointerEvent) {
   if (!resizeSession || e.pointerId !== resizeSession.pointerId) return;
   e.preventDefault();
-  const nextH = resizeSession.startHeight + (e.clientY - resizeSession.startY);
+  const uiScale =
+    parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ac-ui-scale')) || 1;
+  const nextH = resizeSession.startHeight + (e.clientY - resizeSession.startY) / uiScale;
   cssEditorHeight.value = Math.round(Math.max(120, Math.min(480, nextH)));
 }
 
@@ -241,21 +249,6 @@ function onCssInput(e: Event) {
   emit('update:customCss', val);
 }
 
-function onCssKeyDown(e: KeyboardEvent) {
-  if (e.key === 'Tab') {
-    e.preventDefault();
-    const el = e.target as HTMLTextAreaElement;
-    const start = el.selectionStart;
-    const end = el.selectionEnd;
-    const next = cssDraft.value.slice(0, start) + '  ' + cssDraft.value.slice(end);
-    cssDraft.value = next;
-    emit('update:customCss', next);
-    requestAnimationFrame(() => {
-      el.selectionStart = el.selectionEnd = start + 2;
-    });
-  }
-}
-
 function resetDefaultCss() {
   cssDraft.value = DEFAULT_PENPA_MD3_CSS;
   emit('update:customCss', DEFAULT_PENPA_MD3_CSS);
@@ -279,10 +272,14 @@ onBeforeUnmount(() => {
   <Transition name="ac-settings-modal">
     <div v-if="open" class="ac-settings-backdrop" @pointerdown.self="closeDialog">
       <section
+        ref="dialogCardEl"
         class="ac-settings-card"
         role="dialog"
         aria-modal="true"
+        tabindex="-1"
         :aria-label="messages.settings.ariaLabel"
+        @keydown.esc.stop.prevent="closeDialog"
+        @keydown="trapModalTabKey($event, dialogCardEl)"
       >
         <header class="ac-settings-header">
           <div class="ac-settings-title">{{ messages.settings.title }}</div>
@@ -306,8 +303,10 @@ onBeforeUnmount(() => {
                 <button
                   v-for="opt in LOCALE_OPTIONS"
                   :key="opt.value"
+                  type="button"
                   class="ac-lang-seg-btn"
                   :class="{ active: currentLocale === opt.value }"
+                  :aria-pressed="currentLocale === opt.value"
                   @click="selectLanguage(opt.value)"
                 >
                   {{ opt.label }}
@@ -326,8 +325,10 @@ onBeforeUnmount(() => {
                 <button
                   v-for="opt in themeModeOptions"
                   :key="opt.value"
+                  type="button"
                   class="ac-lang-seg-btn"
                   :class="{ active: themeMode === opt.value }"
+                  :aria-pressed="themeMode === opt.value"
                   @click="setThemeMode(opt.value)"
                 >
                   {{ opt.label }}
@@ -344,6 +345,7 @@ onBeforeUnmount(() => {
                     role="switch"
                     class="ac-md3-switch"
                     :aria-checked="dynamicColorSupported && dynamicColorEnabled"
+                    :aria-disabled="!dynamicColorSupported ? 'true' : undefined"
                     :aria-label="messages.settings.dynamicColorLabel"
                     :class="{
                       checked: dynamicColorSupported && dynamicColorEnabled,
@@ -379,8 +381,10 @@ onBeforeUnmount(() => {
                 <button
                   v-for="opt in buttonDisplayOptions"
                   :key="opt.value"
+                  type="button"
                   class="ac-lang-seg-btn"
                   :class="{ active: buttonDisplayMode === opt.value }"
+                  :aria-pressed="buttonDisplayMode === opt.value"
                   @click="emit('update:buttonDisplayMode', opt.value)"
                 >
                   {{ opt.label }}
@@ -388,21 +392,21 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div class="ac-setting-row ac-row-gap-top ac-slider-setting-row">
-              <div class="ac-setting-label">{{ messages.settings.globalScaleLabel }}</div>
-              <div class="ac-setting-slider-ctrl">
-                <MdSlider
-                  :model-value="globalScale"
-                  :min="0.7"
-                  :max="1.5"
-                  :step="0.05"
-                  width="156px"
-                  :format-value="formatPercent"
-                  :aria-label="messages.settings.globalScaleLabel"
-                  @update:model-value="emit('update:globalScale', $event)"
-                />
-                <span class="ac-setting-slider-val">{{ formatPercent(globalScale) }}</span>
+            <div class="ac-setting-row ac-row-gap-top">
+              <div>
+                <div class="ac-setting-label">{{ messages.settings.globalScaleLabel }}</div>
+                <div class="ac-setting-desc">
+                  {{ formatMessage(messages.settings.globalScaleDesc, { pct: formatPercent(globalScale) }) }}
+                </div>
               </div>
+              <button
+                type="button"
+                class="ac-btn action tonal has-icon"
+                @click="emit('open-global-scale')"
+              >
+                <MdIcon name="tune" :size="15" />
+                <span>{{ messages.settings.openGlobalScaleWindow }}</span>
+              </button>
             </div>
 
             <div class="ac-setting-row ac-row-gap-top ac-slider-setting-row">
@@ -460,6 +464,7 @@ onBeforeUnmount(() => {
                     role="switch"
                     class="ac-md3-switch"
                     :aria-checked="canOverlayMode && overlayFullCanvas"
+                    :aria-disabled="!canOverlayMode ? 'true' : undefined"
                     :aria-label="messages.settings.overlayFullCanvasLabel"
                     :class="{
                       checked: canOverlayMode && overlayFullCanvas,
@@ -504,6 +509,21 @@ onBeforeUnmount(() => {
                 </span>
               </button>
             </div>
+
+            <div class="ac-setting-row ac-row-gap-top">
+              <div>
+                <div class="ac-setting-label">{{ messages.settings.hotkeysLabel }}</div>
+                <div class="ac-setting-desc">{{ messages.settings.hotkeysDesc }}</div>
+              </div>
+              <button
+                type="button"
+                class="ac-btn action tonal has-icon"
+                @click="emit('open-hotkeys')"
+              >
+                <MdIcon name="keyboard" :size="15" />
+                <span>{{ messages.settings.openHotkeysWindow }}</span>
+              </button>
+            </div>
           </div>
 
           <!-- Android Compatibility Section: Auto-Composite Overlay onto System Screenshots -->
@@ -546,6 +566,7 @@ onBeforeUnmount(() => {
                       role="switch"
                       class="ac-md3-switch unavailable"
                       aria-checked="false"
+                      aria-disabled="true"
                       :aria-label="messages.settings.androidShotLabel"
                       @click="handleAndroidShotUnavailable"
                     >
@@ -576,6 +597,7 @@ onBeforeUnmount(() => {
                         </span>
                         <button
                           v-if="androidScreenshotStatus.enabled && !androidScreenshotStatus.hasWritePermission"
+                          type="button"
                           class="ac-btn action tonal"
                           @click="emit('request-android-all-files')"
                         >
@@ -631,9 +653,9 @@ onBeforeUnmount(() => {
                       :style="{ height: `${cssEditorHeight}px` }"
                       :value="cssDraft"
                       spellcheck="false"
+                      :aria-label="messages.settings.cssLabel"
                       :placeholder="messages.settings.cssPlaceholder"
                       @input="onCssInput"
-                      @keydown="onCssKeyDown"
                       @focus="setAndroidKeyboardFocusable(true)"
                       @blur="setAndroidKeyboardFocusable(false)"
                     />
@@ -645,10 +667,10 @@ onBeforeUnmount(() => {
                   </div>
 
                   <div class="ac-setting-actions">
-                    <button class="ac-btn action tonal" @click="resetDefaultCss">
+                    <button type="button" class="ac-btn action tonal" @click="resetDefaultCss">
                       {{ messages.settings.cssResetDefault }}
                     </button>
-                    <button class="ac-btn action" @click="clearCss">
+                    <button type="button" class="ac-btn action" @click="clearCss">
                       {{ messages.settings.cssClear }}
                     </button>
                   </div>
@@ -664,11 +686,11 @@ onBeforeUnmount(() => {
             <div class="ac-setting-row">
               <div class="ac-setting-label">{{ messages.settings.linksLabel }}</div>
               <div class="ac-setting-actions">
-                <button class="ac-btn action tonal" @click="handleOpenExternal(GITHUB_REPO_URL)">
+                <button type="button" class="ac-btn action tonal" @click="handleOpenExternal(GITHUB_REPO_URL)">
                   <span>{{ messages.settings.githubLink }}</span>
                   <MdIcon name="open_in_new" :size="14" />
                 </button>
-                <button class="ac-btn action" @click="handleOpenExternal(GITHUB_ISSUES_URL)">
+                <button type="button" class="ac-btn action" @click="handleOpenExternal(GITHUB_ISSUES_URL)">
                   <span>{{ messages.settings.issueLink }}</span>
                   <MdIcon name="open_in_new" :size="14" />
                 </button>
@@ -686,6 +708,10 @@ onBeforeUnmount(() => {
 .ac-settings-modal-enter-active,
 .ac-settings-modal-leave-active {
   transition: opacity 0.2s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-settings-modal-leave-active {
+  pointer-events: none;
 }
 
 .ac-settings-modal-enter-active .ac-settings-card,
@@ -720,8 +746,11 @@ onBeforeUnmount(() => {
 }
 
 .ac-settings-card {
-  width: min(560px, calc((100vw - 32px) / var(--ac-ui-scale, 1)));
-  max-height: calc(min(84vh, 680px) / var(--ac-ui-scale, 1));
+  flex-shrink: 0;
+  width: min(560px, calc((100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 32px) / var(--ac-ui-scale, 1)));
+  max-height: calc(
+    min(84vh, 100vh - var(--ac-safe-top, 0px) - var(--ac-safe-bottom, 0px) - 32px, 680px) / var(--ac-ui-scale, 1)
+  );
   transform: scale(var(--ac-ui-scale, 1));
   transform-origin: center center;
   display: flex;
@@ -932,6 +961,11 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
+.ac-lang-seg-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
+}
+
 /* Authentic Material Design 3 Switch */
 .ac-md3-switch {
   position: relative;
@@ -1058,6 +1092,7 @@ onBeforeUnmount(() => {
 .ac-css-editor-wrap:focus-within,
 .ac-css-editor-wrap.resizing {
   border-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
 }
 
 .ac-css-editor {

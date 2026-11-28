@@ -17,6 +17,7 @@ import dragIndicatorSvg from '@material-symbols/svg-400/rounded/drag_indicator.s
 import gridOnSvg from '@material-symbols/svg-400/rounded/grid_on.svg?raw';
 import imageSvg from '@material-symbols/svg-400/rounded/image.svg?raw';
 import keepSvg from '@material-symbols/svg-400/rounded/keep.svg?raw';
+import keyboardSvg from '@material-symbols/svg-400/rounded/keyboard.svg?raw';
 import keyboardArrowDownSvg from '@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw';
 import keyboardArrowUpSvg from '@material-symbols/svg-400/rounded/keyboard_arrow_up.svg?raw';
 import layersSvg from '@material-symbols/svg-400/rounded/layers.svg?raw';
@@ -26,9 +27,11 @@ import logoutSvg from '@material-symbols/svg-400/rounded/logout.svg?raw';
 import openInNewSvg from '@material-symbols/svg-400/rounded/open_in_new.svg?raw';
 import recenterSvg from '@material-symbols/svg-400/rounded/recenter.svg?raw';
 import removeSvg from '@material-symbols/svg-400/rounded/remove.svg?raw';
+import restartAltSvg from '@material-symbols/svg-400/rounded/restart_alt.svg?raw';
 import settingsSvg from '@material-symbols/svg-400/rounded/settings.svg?raw';
 import stackSvg from '@material-symbols/svg-400/rounded/stack.svg?raw';
 import stackGroupSvg from '@material-symbols/svg-400/rounded/stack_group.svg?raw';
+import tuneSvg from '@material-symbols/svg-400/rounded/tune.svg?raw';
 import verticalAlignBottomSvg from '@material-symbols/svg-400/rounded/vertical_align_bottom.svg?raw';
 import verticalAlignTopSvg from '@material-symbols/svg-400/rounded/vertical_align_top.svg?raw';
 import visibilitySvg from '@material-symbols/svg-400/rounded/visibility.svg?raw';
@@ -52,6 +55,7 @@ const ICONS = {
   grid_on: gridOnSvg,
   image: imageSvg,
   keep: keepSvg,
+  keyboard: keyboardSvg,
   keyboard_arrow_down: keyboardArrowDownSvg,
   keyboard_arrow_up: keyboardArrowUpSvg,
   layers: layersSvg,
@@ -61,9 +65,11 @@ const ICONS = {
   open_in_new: openInNewSvg,
   recenter: recenterSvg,
   remove: removeSvg,
+  restart_alt: restartAltSvg,
   settings: settingsSvg,
   stack: stackSvg,
   stack_group: stackGroupSvg,
+  tune: tuneSvg,
   vertical_align_bottom: verticalAlignBottomSvg,
   vertical_align_top: verticalAlignTopSvg,
   visibility: visibilitySvg,

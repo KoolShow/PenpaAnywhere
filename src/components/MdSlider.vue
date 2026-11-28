@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { safeAreaInsets } from '../core/safeArea';
 
 const props = withDefaults(
   defineProps<{
@@ -35,6 +36,7 @@ const pressed = ref(false);
 const keyboardFocused = ref(false);
 const indicatorPos = ref<{ x: number; y: number }>({ x: 0, y: 0 });
 let activePointerDrag = false;
+let lastInteractionWasPointer = false;
 
 const pct = computed(() => {
   const span = props.max - props.min;
@@ -62,10 +64,18 @@ function updateIndicatorPosition() {
   const el = rootEl.value;
   if (!el) return;
   const rect = el.getBoundingClientRect();
+  const safe = safeAreaInsets.value;
+  const uiScale =
+    parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ac-ui-scale')) || 1;
+  const padX = Math.round(28 * uiScale);
+  const padY = Math.round(38 * uiScale);
+  const vw = window.innerWidth || 1280;
   const handleMargin = Math.min(rect.width * 0.5, 2);
   const handleX = rect.left + handleMargin + pct.value * Math.max(0, rect.width - handleMargin * 2);
-  const clampedX = Math.max(28, Math.min((window.innerWidth || 1280) - 28, handleX));
-  const clampedY = Math.max(40, rect.top - 8);
+  const minX = safe.left + padX;
+  const maxX = Math.max(minX, vw - safe.right - padX);
+  const clampedX = Math.max(minX, Math.min(maxX, handleX));
+  const clampedY = Math.max(safe.top + padY, rect.top - 8);
   indicatorPos.value = { x: clampedX, y: clampedY };
 }
 
@@ -109,6 +119,7 @@ function onGlobalPointerEnd() {
 
 function onPointerDown() {
   if (props.disabled) return;
+  lastInteractionWasPointer = true;
   activePointerDrag = true;
   pressed.value = true;
   updateIndicatorPosition();
@@ -125,8 +136,14 @@ function onInput(e: Event) {
   }
 }
 
+function onKeyDown() {
+  lastInteractionWasPointer = false;
+  keyboardFocused.value = true;
+  updateIndicatorPosition();
+}
+
 function onFocus() {
-  if (!activePointerDrag && inputEl.value?.matches(':focus-visible')) {
+  if (!activePointerDrag && (!lastInteractionWasPointer || inputEl.value?.matches(':focus-visible'))) {
     keyboardFocused.value = true;
     updateIndicatorPosition();
   }
@@ -141,7 +158,8 @@ function onChange() {
   if (!activePointerDrag && pressed.value) {
     pressed.value = false;
   }
-  if (!activePointerDrag && inputEl.value && !inputEl.value.matches(':focus-visible')) {
+  if (!activePointerDrag && lastInteractionWasPointer) {
+    lastInteractionWasPointer = false;
     blurSliderInput();
   }
 }
@@ -176,6 +194,7 @@ onBeforeUnmount(() => {
       :aria-label="ariaLabel"
       @input="onInput"
       @change="onChange"
+      @keydown="onKeyDown"
       @focus="onFocus"
       @blur="onBlur"
     />

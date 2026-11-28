@@ -74,6 +74,8 @@ const buttonClass = computed(() => {
     :class="buttonClass"
     :title="title || label"
     :aria-label="label"
+    :aria-pressed="variant === 'toggle' ? active : undefined"
+    :aria-disabled="unavailable ? 'true' : undefined"
     :disabled="disabled"
   >
     <MdIcon
