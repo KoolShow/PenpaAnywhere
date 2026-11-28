@@ -365,7 +365,9 @@ async fn set_overlay_window_mode(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn update_hit_regions(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppOverlayState>,
     enabled: bool,
@@ -376,8 +378,11 @@ fn update_hit_regions(
     quads: Option<Vec<Vec<Point2D>>>,
     quad: Option<Vec<Point2D>>,
     gizmo_quad: Option<Vec<Point2D>>,
+    target_label: Option<String>,
 ) -> Result<(), String> {
-    let label = window.label().to_string();
+    let label = target_label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| window.label().to_string());
     if let Ok(mut guard) = state.0.lock() {
         let vp = guard.viewports.entry(label.clone()).or_default();
         vp.auto_passthrough = enabled;
@@ -404,7 +409,11 @@ fn update_hit_regions(
         };
         if !enabled {
             vp.last_ignore = Some(false);
-            let _ = window.set_ignore_cursor_events(false);
+            if let Some(target_win) = app.get_webview_window(&label) {
+                let _ = target_win.set_ignore_cursor_events(false);
+            } else {
+                let _ = window.set_ignore_cursor_events(false);
+            }
         }
     }
     Ok(())
@@ -643,21 +652,37 @@ fn is_debug_build() -> bool {
 }
 
 #[tauri::command]
-fn toggle_devtools(window: WebviewWindow) -> bool {
+fn toggle_devtools(
+    app: AppHandle,
+    window: WebviewWindow,
+    target_label: Option<String>,
+) -> bool {
     #[cfg(debug_assertions)]
     {
-        if window.is_devtools_open() {
-            window.close_devtools();
+        let target = target_label
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|lbl| app.get_webview_window(&lbl))
+            .unwrap_or(window);
+        if target.is_devtools_open() {
+            target.close_devtools();
         } else {
-            window.open_devtools();
+            target.open_devtools();
         }
         true
     }
     #[cfg(not(debug_assertions))]
     {
-        let _ = window;
+        let _ = (app, window, target_label);
         false
     }
+}
+
+#[tauri::command]
+async fn focus_window(app: AppHandle, label: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_focus();
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1377,15 +1402,23 @@ fn emit_safe_area_insets_for_window(
     monitor_hint: Option<&MonitorDescriptor>,
 ) {
     let insets = read_window_safe_area_insets(window, is_overlay, monitor_hint);
-    let _ = window.emit_to(window.label(), "safe-area-insets-changed", insets);
+    let lbl = window.label();
+    let _ = window.emit_to(lbl, "safe-area-insets-changed", insets);
+    if lbl != "main" {
+        let _ = window.emit_to("main", "safe-area-insets-for", (lbl, insets));
+    }
 }
 
 #[tauri::command]
 fn get_safe_area_insets(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppOverlayState>,
+    target_label: Option<String>,
 ) -> SafeAreaInsets {
-    let label = window.label().to_string();
+    let label = target_label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| window.label().to_string());
     if label.starts_with("dock-") || label.starts_with("surface-") {
         return SafeAreaInsets::default();
     }
@@ -1404,7 +1437,8 @@ fn get_safe_area_insets(
             (g.is_overlay_mode, mon)
         })
         .unwrap_or((true, None));
-    read_window_safe_area_insets(&window, is_overlay, mon_hint.as_ref())
+    let target_win = app.get_webview_window(&label).unwrap_or(window);
+    read_window_safe_area_insets(&target_win, is_overlay, mon_hint.as_ref())
 }
 
 fn apply_window_rect(window: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
@@ -1797,10 +1831,15 @@ async fn set_multi_monitor_enabled(
 
 #[tauri::command]
 async fn viewport_ready(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppOverlayState>,
+    target_label: Option<String>,
 ) -> Result<(), String> {
-    let label = window.label().to_string();
+    let label = target_label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| window.label().to_string());
+    let target_win = app.get_webview_window(&label).unwrap_or(window);
     let mon = state.0.lock().ok().and_then(|g| {
         if label == "main" {
             resolve_main_monitor(&g.monitors, g.main_monitor_id.as_deref())
@@ -1812,11 +1851,11 @@ async fn viewport_ready(
         }
     });
     if let Some(m) = mon {
-        fit_overlay_window_to_monitor(&window, Some(&m));
-        emit_safe_area_insets_for_window(&window, true, Some(&m));
+        fit_overlay_window_to_monitor(&target_win, Some(&m));
+        emit_safe_area_insets_for_window(&target_win, true, Some(&m));
     }
     if label != "main" {
-        let _ = window.show();
+        let _ = target_win.show();
     }
     Ok(())
 }
@@ -2524,6 +2563,7 @@ fn spawn_windows_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                             if last_safe_insets.get(lbl).copied() != Some(insets) {
                                 last_safe_insets.insert(lbl.clone(), insets);
                                 let _ = app.emit_to(lbl, "safe-area-insets-changed", insets);
+                                let _ = app.emit_to("main", "safe-area-insets-for", (lbl, insets));
                             }
                         }
                     }
@@ -2548,6 +2588,7 @@ fn spawn_windows_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                         guard.active_surface_drag = None;
                     }
                     let _ = app.emit_to(&drag.label, "surface-drag-ended", ());
+                    let _ = app.emit_to("main", "surface-drag-ended-for", &drag.label);
                 } else if let Some(win) = app.get_webview_window(&drag.label) {
                     let next_x = drag.win_start.0 + (pt.x - drag.cursor_start.0);
                     let next_y = drag.win_start.1 + (pt.y - drag.cursor_start.1);
@@ -2588,7 +2629,7 @@ fn spawn_windows_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                     find_monitor_for_point(&monitors_snapshot, pt.x, pt.y).map(|m| m.id);
                 if cur_mon_id != last_cursor_monitor_id {
                     last_cursor_monitor_id = cur_mon_id.clone();
-                    let _ = app.emit("cursor-monitor-changed", &cur_mon_id);
+                    let _ = app.emit_to("main", "cursor-monitor-changed", &cur_mon_id);
                 }
             }
 
@@ -2658,13 +2699,29 @@ fn spawn_windows_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                         || (local_y - prev_cursor.1).abs() >= 2.0
                     {
                         last_emitted_cursor.insert(label.clone(), (local_x, local_y));
-                        let _ = app.emit_to(&label, "overlay-cursor-pos", (local_x, local_y));
+                        if label == "main" {
+                            let _ = app.emit_to("main", "overlay-cursor-pos", (local_x, local_y));
+                        } else {
+                            let _ = app.emit_to(
+                                "main",
+                                "overlay-cursor-pos-for",
+                                (&label, local_x, local_y),
+                            );
+                        }
                     }
                 } else if was_in_win {
                     // Emit one clean out-of-bounds notification on leave so hover toolbars dismiss immediately
                     last_cursor_in_window.insert(label.clone(), false);
                     last_emitted_cursor.insert(label.clone(), (-10000.0, -10000.0));
-                    let _ = app.emit_to(&label, "overlay-cursor-pos", (-10000.0_f64, -10000.0_f64));
+                    if label == "main" {
+                        let _ = app.emit_to("main", "overlay-cursor-pos", (-10000.0_f64, -10000.0_f64));
+                    } else {
+                        let _ = app.emit_to(
+                            "main",
+                            "overlay-cursor-pos-for",
+                            (&label, -10000.0_f64, -10000.0_f64),
+                        );
+                    }
                 }
 
                 let hit_bar = point_in_rect_padded(local_x, local_y, &vp.bar_rect, 14.0);
@@ -2976,6 +3033,7 @@ fn spawn_macos_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                             if last_safe_insets.get(lbl).copied() != Some(insets) {
                                 last_safe_insets.insert(lbl.clone(), insets);
                                 let _ = app.emit_to(lbl, "safe-area-insets-changed", insets);
+                                let _ = app.emit_to("main", "safe-area-insets-for", (lbl, insets));
                             }
                         }
                     }
@@ -2999,6 +3057,7 @@ fn spawn_macos_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                         guard.active_surface_drag = None;
                     }
                     let _ = app.emit_to(&drag.label, "surface-drag-ended", ());
+                    let _ = app.emit_to("main", "surface-drag-ended-for", &drag.label);
                 } else if let Some(win) = app.get_webview_window(&drag.label) {
                     let cur_x = pt.0.round() as i32;
                     let cur_y = pt.1.round() as i32;
@@ -3098,12 +3157,28 @@ fn spawn_macos_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                         || (local_y - prev_cursor.1).abs() >= 2.0
                     {
                         last_emitted_cursor.insert(label.clone(), (local_x, local_y));
-                        let _ = app.emit_to(&label, "overlay-cursor-pos", (local_x, local_y));
+                        if label == "main" {
+                            let _ = app.emit_to("main", "overlay-cursor-pos", (local_x, local_y));
+                        } else {
+                            let _ = app.emit_to(
+                                "main",
+                                "overlay-cursor-pos-for",
+                                (&label, local_x, local_y),
+                            );
+                        }
                     }
                 } else if was_inside {
                     last_cursor_in_window.insert(label.clone(), false);
                     last_emitted_cursor.insert(label.clone(), (-10000.0, -10000.0));
-                    let _ = app.emit_to(&label, "overlay-cursor-pos", (-10000.0_f64, -10000.0_f64));
+                    if label == "main" {
+                        let _ = app.emit_to("main", "overlay-cursor-pos", (-10000.0_f64, -10000.0_f64));
+                    } else {
+                        let _ = app.emit_to(
+                            "main",
+                            "overlay-cursor-pos-for",
+                            (&label, -10000.0_f64, -10000.0_f64),
+                        );
+                    }
                 }
 
                 let hit_bar = point_in_rect_padded(local_x, local_y, &vp.bar_rect, 14.0);
@@ -3198,7 +3273,8 @@ pub fn run() {
             relay_penpa_input,
             close_app,
             is_debug_build,
-            toggle_devtools
+            toggle_devtools,
+            focus_window
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
