@@ -19,4 +19,7 @@
     <string name="toast_all_files_needed_composite">需要文件访问权限才能合成截图，请授权</string>
     <string name="toast_screenshot_composite_success">已将完整叠加层合成到截图</string>
     <string name="toast_screenshot_composite_failed">截图合成失败：%1$s</string>
+    <string name="toast_image_load_failed">无法读取所选图片</string>
+    <string name="toast_switch_image_mode_failed">切换到图片模式失败</string>
+    <string name="toast_press_back_again_exit_image_mode">再按一次退出图片模式</string>
 </resources>

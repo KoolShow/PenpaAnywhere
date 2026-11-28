@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -16,6 +17,7 @@ import android.os.Message
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
+import android.util.TypedValue
 import android.view.View
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
@@ -33,7 +35,9 @@ import android.widget.Toast
 import androidx.webkit.WebResourceErrorCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewClientCompat
+import org.json.JSONArray
 import java.io.File
+import kotlin.math.roundToInt
 
 object OverlayWebViewFactory {
     private const val TAG = "PenpaAnywhereWeb"
@@ -45,6 +49,7 @@ object OverlayWebViewFactory {
         val url = rawUrl?.trim() ?: return false
         if (url.isEmpty() || url.length > 32768) return false
         if (url.any { it.isISOControl() || it.isWhitespace() }) return false
+        if (isAppInternalUrl(url)) return false
         val uri = try {
             Uri.parse(url)
         } catch (_: Exception) {
@@ -182,6 +187,7 @@ object OverlayWebViewFactory {
         private val onCopyText: (String) -> Boolean = { false },
         private val onClose: () -> Unit,
         private val onPickImage: () -> Unit,
+        private val onNotifyFlushComplete: (String) -> Unit = {},
     ) {
         @JavascriptInterface
         fun isOverlayMode(): Boolean = overlayMode
@@ -265,6 +271,80 @@ object OverlayWebViewFactory {
         fun pickImage() {
             onPickImage()
         }
+
+        @JavascriptInterface
+        fun notifyFlushComplete(token: String) {
+            onNotifyFlushComplete(token)
+        }
+    }
+
+    /**
+     * Parse & clamp CSS gesture exclusion rects for Android API 29+ back-swipe protection,
+     * respecting the strict 200dp vertical quota per left/right screen edge while keeping full width.
+     */
+    fun applySystemGestureExclusions(
+        view: View,
+        rawExclusions: JSONArray?,
+        scaleX: Float,
+        scaleY: Float,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val w = view.width
+        val h = view.height
+        if (w <= 0 || h <= 0) {
+            view.systemGestureExclusionRects = emptyList()
+            return
+        }
+        if (rawExclusions == null || rawExclusions.length() == 0) {
+            view.systemGestureExclusionRects = emptyList()
+            return
+        }
+
+        val maxQuotaPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            200f,
+            view.resources.displayMetrics,
+        ).roundToInt().coerceAtLeast(1)
+        val edgeBandPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            56f,
+            view.resources.displayMetrics,
+        ).roundToInt().coerceAtLeast(48)
+
+        var leftUsed = 0
+        var rightUsed = 0
+        val out = ArrayList<Rect>()
+
+        for (i in 0 until rawExclusions.length()) {
+            val o = rawExclusions.optJSONObject(i) ?: continue
+            val cw = o.optDouble("w", 0.0)
+            val ch = o.optDouble("h", 0.0)
+            if (cw <= 1.0 || ch <= 1.0) continue
+            val cx = o.optDouble("x", 0.0)
+            val cy = o.optDouble("y", 0.0)
+
+            val rLeft = (cx * scaleX).roundToInt().coerceIn(0, w)
+            val rTop = (cy * scaleY).roundToInt().coerceIn(0, h)
+            val rRight = ((cx + cw) * scaleX).roundToInt().coerceIn(0, w)
+            val rBottom = ((cy + ch) * scaleY).roundToInt().coerceIn(0, h)
+            var rectH = rBottom - rTop
+            if (rRight <= rLeft || rectH <= 0) continue
+
+            val touchesLeft = rLeft < edgeBandPx
+            val touchesRight = rRight > w - edgeBandPx
+            if (!touchesLeft && !touchesRight) continue
+
+            var avail = rectH
+            if (touchesLeft) avail = minOf(avail, maxQuotaPx - leftUsed)
+            if (touchesRight) avail = minOf(avail, maxQuotaPx - rightUsed)
+            if (avail <= 0) continue
+
+            rectH = avail
+            if (touchesLeft) leftUsed += rectH
+            if (touchesRight) rightUsed += rectH
+            out.add(Rect(rLeft, rTop, rRight, (rTop + rectH).coerceAtMost(h)))
+        }
+        view.systemGestureExclusionRects = out
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -374,14 +454,23 @@ object OverlayWebViewFactory {
 
                 // Prevent native Activity-bound AlertDialog crashes in TYPE_APPLICATION_OVERLAY Service
                 override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                    if (!bridge.isOverlayMode()) return false
                     Log.w(TAG, "Suppressed native jsAlert in overlay: $message")
+                    val appCtx = view?.context?.applicationContext
+                    val msgText = message?.takeIf { it.isNotBlank() }
+                    if (appCtx != null && msgText != null) {
+                        mainHandler.post {
+                            Toast.makeText(appCtx, msgText, Toast.LENGTH_SHORT).show()
+                        }
+                    }
                     result?.confirm()
                     return true
                 }
 
                 override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                    Log.w(TAG, "Auto-confirmed native jsConfirm in overlay: $message")
-                    result?.confirm()
+                    if (!bridge.isOverlayMode()) return false
+                    Log.w(TAG, "Cancelled native jsConfirm in overlay: $message")
+                    result?.cancel()
                     return true
                 }
 
@@ -392,8 +481,9 @@ object OverlayWebViewFactory {
                     defaultValue: String?,
                     result: JsPromptResult?,
                 ): Boolean {
-                    Log.w(TAG, "Suppressed native jsPrompt in overlay: $message")
-                    result?.confirm(defaultValue ?: "")
+                    if (!bridge.isOverlayMode()) return false
+                    Log.w(TAG, "Cancelled native jsPrompt in overlay: $message")
+                    result?.cancel()
                     return true
                 }
             }

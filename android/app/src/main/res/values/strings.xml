@@ -19,4 +19,7 @@
     <string name="toast_all_files_needed_composite">All files access required to composite screenshot</string>
     <string name="toast_screenshot_composite_success">Full overlay composited onto screenshot</string>
     <string name="toast_screenshot_composite_failed">Screenshot composite failed: %1$s</string>
+    <string name="toast_image_load_failed">Failed to load selected image</string>
+    <string name="toast_switch_image_mode_failed">Failed to switch to Image Mode</string>
+    <string name="toast_press_back_again_exit_image_mode">Press back again to exit Image Mode</string>
 </resources>

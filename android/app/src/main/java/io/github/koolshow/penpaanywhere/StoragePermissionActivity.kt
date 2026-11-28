@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -22,6 +23,8 @@ class StoragePermissionActivity : AppCompatActivity() {
         @Volatile
         var onResult: ((granted: Boolean) -> Unit)? = null
     }
+
+    private var resultSent = false
 
     private val allFilesLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -55,7 +58,12 @@ class StoragePermissionActivity : AppCompatActivity() {
                 allFilesLauncher.launch(intent)
             } catch (_: Exception) {
                 val fallback = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                allFilesLauncher.launch(fallback)
+                try {
+                    allFilesLauncher.launch(fallback)
+                } catch (e: Exception) {
+                    Log.w("PenpaAnywhereWeb", "Unable to launch all-files access settings", e)
+                    finishWithResult(false)
+                }
             }
         } else {
             val perms = arrayOf(
@@ -74,9 +82,22 @@ class StoragePermissionActivity : AppCompatActivity() {
     }
 
     private fun finishWithResult(granted: Boolean) {
+        resultSent = true
         val cb = onResult
         onResult = null
         cb?.invoke(granted)
-        finish()
+        if (!isFinishing) {
+            finish()
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing && !resultSent) {
+            resultSent = true
+            val cb = onResult
+            onResult = null
+            cb?.invoke(false)
+        }
+        super.onDestroy()
     }
 }

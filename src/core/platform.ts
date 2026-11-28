@@ -1,5 +1,12 @@
 export type RuntimePlatform = 'tauri' | 'android-overlay' | 'android-app' | 'web';
 
+export interface SystemGestureExclusionRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface AndroidScreenshotCompositeStatus {
   state: 'unset' | 'enabled' | 'disabled';
   enabled: boolean;
@@ -27,6 +34,7 @@ interface AndroidOverlayInterface {
   copyText?: (text: string) => boolean;
   closeOverlay?: () => void;
   pickImage?: () => void;
+  notifyFlushComplete?: (token: string) => void;
 }
 
 export interface AndroidThemeBundle {
@@ -48,6 +56,7 @@ declare global {
       insets: { top: number; right: number; bottom: number; left: number } | string,
     ) => void;
     __PENPAANYWHERE_FLUSH_STORAGE__?: () => void;
+    __PENPAANYWHERE_FLUSH_ALL_ASYNC__?: (token?: string) => Promise<void>;
     __PENPAANYWHERE_CAPTURE_OVERLAY__?: () => { active: boolean; dataUrl: string };
     __PENPAANYWHERE_ON_SCREENSHOT_PROMPT__?: (fileName: string) => void;
     __PENPAANYWHERE_ON_SCREENSHOT_STATUS__?: (status: AndroidScreenshotCompositeStatus) => void;
@@ -57,8 +66,18 @@ declare global {
     __PENPAANYWHERE_PREVIEW_IMAGE__?: (dataUrl: string, filename: string, mimeType: string) => void;
     __PENPAANYWHERE_IS_DEBUG__?: boolean;
     __PENPAANYWHERE_TOGGLE_DEVTOOLS__?: (shouldToggle?: boolean) => boolean;
+    __PENPAANYWHERE_HANDLE_HOTKEY__?: (ev: {
+      key: string;
+      code: string;
+      ctrlKey: boolean;
+      altKey: boolean;
+      shiftKey: boolean;
+      metaKey: boolean;
+      repeat: boolean;
+    }) => boolean;
     __PENPAANYWHERE_ON_IFRAME_INTERACT__?: (gridId?: string) => void;
     __PENPAANYWHERE_CLONE_GRID__?: (sourceGridId: string, penpaParam: string) => void;
+    __PENPAANYWHERE_HANDLE_DROP__?: (dt: DataTransfer | null) => boolean;
   }
 }
 
@@ -131,7 +150,21 @@ export function isAllowedExternalHttpUrl(rawUrl: string): boolean {
   if (!url || url.length > 32768 || /[\s\u0000-\u001F\u007F]/.test(url)) return false;
   try {
     const parsed = new URL(url);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !!parsed.host;
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+      return false;
+    }
+    const hostLower = parsed.hostname.toLowerCase();
+    if (
+      hostLower === 'tauri.localhost' ||
+      hostLower.endsWith('.tauri.localhost') ||
+      hostLower === 'appassets.androidplatform.net'
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && window.location?.origin && parsed.origin === window.location.origin) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -271,6 +304,15 @@ export async function closeOverlayApp(): Promise<void> {
     }
   } else if (platform === 'android-overlay' || platform === 'android-app') {
     window.AndroidOverlay?.closeOverlay?.();
+  }
+}
+
+export function notifyAndroidFlushComplete(token: string): void {
+  if (!token) return;
+  try {
+    window.AndroidOverlay?.notifyFlushComplete?.(token);
+  } catch (err) {
+    console.warn('[PenpaAnywhere] Android notifyFlushComplete failed:', err);
   }
 }
 

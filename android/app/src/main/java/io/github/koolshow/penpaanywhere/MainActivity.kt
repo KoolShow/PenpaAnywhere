@@ -10,8 +10,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -42,8 +46,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var inAppWebView: WebView? = null
+    private var inAppContainer: FrameLayout? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var overlayToggleBtn: MaterialButton? = null
+    private var lastImageModeBackPressMs: Long = 0L
+    private val flushHandler = Handler(Looper.getMainLooper())
+    private var flushSeq: Long = 0L
+    private var pendingFlushToken: String? = null
+    private var pendingFlushRunnable: Runnable? = null
     @Volatile
     private var lastSafeInsetsJson: String = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}"
 
@@ -67,7 +77,9 @@ class MainActivity : AppCompatActivity() {
                             null,
                         )
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w("PenpaAnywhereWeb", "Failed to read selected image in MainActivity", e)
+                    Toast.makeText(this, getString(R.string.toast_image_load_failed), Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -102,7 +114,18 @@ class MainActivity : AppCompatActivity() {
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
                     if (inAppWebView != null) {
-                        closeInAppWebView()
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastImageModeBackPressMs <= 2000L) {
+                            lastImageModeBackPressMs = 0L
+                            closeInAppWebView()
+                        } else {
+                            lastImageModeBackPressMs = now
+                            Toast.makeText(
+                                this@MainActivity,
+                                getString(R.string.toast_press_back_again_exit_image_mode),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     } else {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -130,6 +153,7 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         val bundleJson = Md3DynamicColorProvider.exportDualTokensJson(this, newConfig)
         if (inAppWebView != null) {
+            inAppContainer?.let { ViewCompat.requestApplyInsets(it) }
             inAppWebView?.post {
                 inAppWebView?.evaluateJavascript(
                     "window.__PENPAANYWHERE_APPLY_ANDROID_THEME_BUNDLE__ && window.__PENPAANYWHERE_APPLY_ANDROID_THEME_BUNDLE__($bundleJson);",
@@ -178,8 +202,15 @@ class MainActivity : AppCompatActivity() {
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(dp(32), sys.top + dp(32), dp(32), sys.bottom + dp(32))
+            val sys = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            )
+            v.setPadding(
+                sys.left + dp(32),
+                sys.top + dp(32),
+                sys.right + dp(32),
+                sys.bottom + dp(32),
+            )
             insets
         }
 
@@ -288,15 +319,47 @@ class MainActivity : AppCompatActivity() {
         moveTaskToBack(true)
     }
 
+    private fun completePendingFlush(token: String) {
+        if (pendingFlushToken != token) return
+        val action = pendingFlushRunnable ?: return
+        pendingFlushToken = null
+        pendingFlushRunnable = null
+        flushHandler.removeCallbacks(action)
+        action.run()
+    }
+
     private fun openInAppWebView() {
+        lastImageModeBackPressMs = 0L
         val surface = Md3DynamicColorProvider.resolveColor(this, MaterialR.attr.colorSurface, "#111318")
         val container = FrameLayout(this).apply {
             setBackgroundColor(surface)
         }
+        inAppContainer = container
         val bridge = OverlayWebViewFactory.JsBridge(
             overlayMode = false,
             onClickThrough = {},
             onFocusable = {},
+            onUpdateHitRegions = { payloadJson ->
+                runOnUiThread {
+                    val activeContainer = inAppContainer ?: return@runOnUiThread
+                    val wv = inAppWebView ?: return@runOnUiThread
+                    try {
+                        val json = JSONObject(payloadJson)
+                        val rawVw = json.optDouble("viewportW", 0.0)
+                        val rawVh = json.optDouble("viewportH", 0.0)
+                        val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+                        val sx = if (wv.width > 0 && rawVw > 1.0) (wv.width.toDouble() / rawVw).toFloat() else density
+                        val sy = if (wv.height > 0 && rawVh > 1.0) (wv.height.toDouble() / rawVh).toFloat() else density
+                        OverlayWebViewFactory.applySystemGestureExclusions(
+                            activeContainer,
+                            json.optJSONArray("systemGestureExclusions"),
+                            sx,
+                            sy,
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            },
             onGetDynamicColorTokens = { Md3DynamicColorProvider.exportCssTokensJson(this) },
             onGetDynamicColorBundle = { Md3DynamicColorProvider.exportDualTokensJson(this) },
             onGetSafeAreaInsets = { lastSafeInsetsJson },
@@ -312,6 +375,7 @@ class MainActivity : AppCompatActivity() {
             },
             onClose = { runOnUiThread { closeInAppWebView() } },
             onPickImage = { runOnUiThread { directImageLauncher.launch("image/*") } },
+            onNotifyFlushComplete = { token -> runOnUiThread { completePendingFlush(token) } },
         )
         val wv = OverlayWebViewFactory.create(
             context = this,
@@ -333,7 +397,9 @@ class MainActivity : AppCompatActivity() {
         )
         ViewCompat.setOnApplyWindowInsetsListener(container) { _, insets ->
             val sys = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime(),
             )
             val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
             val topCss = Math.round(sys.top / density).coerceAtLeast(0)
@@ -358,20 +424,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closeInAppWebView(thenLaunchOverlay: Boolean = false) {
+        lastImageModeBackPressMs = 0L
         val wv = inAppWebView
         if (wv == null) {
+            inAppContainer = null
             showLauncherUi()
             if (thenLaunchOverlay) requestOrStartOverlay()
             return
         }
         inAppWebView = null
+        inAppContainer = null
+        val token = "ma_${++flushSeq}"
         var closed = false
         val finishClose = Runnable {
             if (!closed) {
                 closed = true
+                if (pendingFlushToken == token) {
+                    pendingFlushToken = null
+                    pendingFlushRunnable = null
+                }
                 try {
                     CookieManager.getInstance().flush()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w("PenpaAnywhereWeb", "Failed to flush cookies before closing in-app WebView", e)
                 }
                 wv.onPause()
                 wv.destroy()
@@ -381,23 +456,25 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        wv.postDelayed(finishClose, 180)
+        pendingFlushToken = token
+        pendingFlushRunnable = finishClose
+        // Generous failsafe only if JS engine is unresponsive; normal path completes deterministically via notifyFlushComplete
+        flushHandler.postDelayed(finishClose, 2500)
+        val quoted = JSONObject.quote(token)
         try {
             wv.evaluateJavascript(
-                "window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__();",
-            ) {
-                wv.removeCallbacks(finishClose)
-                finishClose.run()
-            }
+                "if (window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__) { window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__($quoted); } else { window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__(); window.AndroidOverlay && window.AndroidOverlay.notifyFlushComplete && window.AndroidOverlay.notifyFlushComplete($quoted); }",
+                null,
+            )
         } catch (_: Exception) {
-            wv.removeCallbacks(finishClose)
+            flushHandler.removeCallbacks(finishClose)
             finishClose.run()
         }
     }
 
     override fun onPause() {
         inAppWebView?.evaluateJavascript(
-            "window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__();",
+            "window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__ ? window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__() : (window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__());",
             null,
         )
         try {
@@ -408,12 +485,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingFlushRunnable?.let { flushHandler.removeCallbacks(it) }
+        pendingFlushRunnable = null
+        pendingFlushToken = null
         inAppWebView?.evaluateJavascript(
             "window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__();",
             null,
         )
         inAppWebView?.destroy()
         inAppWebView = null
+        inAppContainer = null
         super.onDestroy()
     }
 }

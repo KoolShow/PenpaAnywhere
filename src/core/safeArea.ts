@@ -17,7 +17,7 @@ export const safeAreaInsets = ref<SafeAreaInsets>({
 let nativeOverrideActive = false;
 
 function sanitizeInset(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 400 ? Math.round(v) : 0;
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(800, Math.round(v)) : 0;
 }
 
 function applyInsetsToDom(insets: SafeAreaInsets) {
@@ -144,4 +144,6 @@ export function initSafeAreaBridge(): void {
   }
   window.addEventListener('resize', refreshEnv);
   window.addEventListener('orientationchange', refreshEnv);
+  window.visualViewport?.addEventListener('resize', refreshEnv);
+  window.screen?.orientation?.addEventListener?.('change', refreshEnv);
 }

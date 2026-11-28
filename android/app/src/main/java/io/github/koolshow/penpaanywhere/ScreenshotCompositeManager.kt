@@ -545,6 +545,20 @@ class ScreenshotCompositeManager(
                     Log.w(TAG, "Both fullViewBitmap and glOverlayBitmap are null")
                     return@execute
                 }
+                val expectedRect = snapshot.overlayScreenRect
+                if (
+                    expectedRect != null &&
+                    expectedRect.width() > 0 &&
+                    expectedRect.height() > 0 &&
+                    (baseBmp.width < expectedRect.width() * 0.9f ||
+                        baseBmp.height < expectedRect.height() * 0.9f)
+                ) {
+                    Log.i(
+                        TAG,
+                        "Skipping partial screenshot ${baseBmp.width}x${baseBmp.height} smaller than overlay ${expectedRect.width()}x${expectedRect.height()}",
+                    )
+                    return@execute
+                }
 
                 outBmp = baseBmp.copy(Bitmap.Config.ARGB_8888, true)
                 val canvas = Canvas(outBmp)
