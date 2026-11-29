@@ -176,10 +176,6 @@ object OverlayWebViewFactory {
         private val onGetDynamicColorTokens: () -> String = { "{}" },
         private val onGetDynamicColorBundle: () -> String = { "{}" },
         private val onGetSafeAreaInsets: () -> String = { "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}" },
-        private val onGetScreenshotCompositeStatus: () -> String = { "{}" },
-        private val onSetScreenshotCompositeEnabled: (Boolean) -> Unit = {},
-        private val onRespondScreenshotPrompt: (String) -> Unit = {},
-        private val onRequestAllFilesPermission: () -> Unit = {},
         private val onSwitchToImageActivity: () -> Unit = {},
         private val onSwitchToOverlayService: () -> Unit = {},
         private val onOpenExternalUrl: (String) -> Unit = {},
@@ -218,24 +214,6 @@ object OverlayWebViewFactory {
 
         @JavascriptInterface
         fun getSafeAreaInsets(): String = onGetSafeAreaInsets()
-
-        @JavascriptInterface
-        fun getScreenshotCompositeStatus(): String = onGetScreenshotCompositeStatus()
-
-        @JavascriptInterface
-        fun setScreenshotCompositeEnabled(enabled: Boolean) {
-            onSetScreenshotCompositeEnabled(enabled)
-        }
-
-        @JavascriptInterface
-        fun respondScreenshotPrompt(choice: String) {
-            onRespondScreenshotPrompt(choice)
-        }
-
-        @JavascriptInterface
-        fun requestAllFilesPermission() {
-            onRequestAllFilesPermission()
-        }
 
         @JavascriptInterface
         fun switchToImageActivity() {

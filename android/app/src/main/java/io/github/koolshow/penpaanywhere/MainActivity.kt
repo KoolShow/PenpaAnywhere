@@ -1,15 +1,12 @@
 package io.github.koolshow.penpaanywhere
 
-import android.Manifest
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -87,15 +84,10 @@ class MainActivity : AppCompatActivity() {
     private val overlayPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (Settings.canDrawOverlays(this)) {
-                ensureMediaReadThenStartOverlay()
+                startOverlayAndMinimize()
             } else {
                 Toast.makeText(this, getString(R.string.toast_overlay_permission_required), Toast.LENGTH_SHORT).show()
             }
-        }
-
-    private val mediaReadPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            startOverlayAndMinimize()
         }
 
     private fun dp(v: Int): Int =
@@ -287,27 +279,9 @@ class MainActivity : AppCompatActivity() {
             overlayPermissionLauncher.launch(intent)
             return
         }
-        ensureMediaReadThenStartOverlay()
-    }
-
-    private fun ensureMediaReadThenStartOverlay() {
-        val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
-        val readPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_IMAGES
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
-        }
-        val hasRead = hasAllFiles ||
-            ContextCompat.checkSelfPermission(this, readPerm) == PackageManager.PERMISSION_GRANTED
-        val prefs = getSharedPreferences("penpaanywhere_prefs", MODE_PRIVATE)
-        val askedOnce = prefs.getBoolean("asked_media_read_once", false)
-        if (!hasRead && !askedOnce) {
-            prefs.edit().putBoolean("asked_media_read_once", true).apply()
-            mediaReadPermissionLauncher.launch(readPerm)
-            return
-        }
         startOverlayAndMinimize()
     }
+
 
     private fun startOverlayAndMinimize() {
         val intent = Intent(this, OverlayService::class.java)

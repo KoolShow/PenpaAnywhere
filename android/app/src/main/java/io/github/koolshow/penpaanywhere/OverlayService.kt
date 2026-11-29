@@ -9,8 +9,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
@@ -190,7 +188,6 @@ class OverlayService : Service() {
     private lateinit var webLayoutParams: WindowManager.LayoutParams
     private var rootContainer: FrameLayout? = null
     private var webView: WebView? = null
-    private var screenshotManager: ScreenshotCompositeManager? = null
 
     // Legacy proxies only used on Android < 13 (API < 33)
     private var boardProxy: TouchProxyWindow? = null
@@ -372,18 +369,6 @@ class OverlayService : Service() {
             onGetSafeAreaInsets = {
                 lastSafeInsetsJson
             },
-            onGetScreenshotCompositeStatus = {
-                screenshotManager?.getStatusJson() ?: "{}"
-            },
-            onSetScreenshotCompositeEnabled = { enabled ->
-                mainHandler.post { screenshotManager?.setEnabled(enabled) }
-            },
-            onRespondScreenshotPrompt = { choice ->
-                mainHandler.post { screenshotManager?.respondToFirstTimePrompt(choice) }
-            },
-            onRequestAllFilesPermission = {
-                mainHandler.post { screenshotManager?.requestWritePermissionFromUi() }
-            },
             onSwitchToImageActivity = {
                 mainHandler.post { switchToImageActivity() }
             },
@@ -461,63 +446,6 @@ class OverlayService : Service() {
         wv.resumeTimers()
         wv.loadUrl(OverlayWebViewFactory.ENTRY_URL)
 
-        screenshotManager = ScreenshotCompositeManager(
-            context = this,
-            captureOverlayAsync = { cb ->
-                val activeWv = webView
-                if (activeWv == null) {
-                    cb(false, null)
-                    return@ScreenshotCompositeManager
-                }
-                // Capture the full overlay WebView (control bar, Penpa+ dock, SVG handles, DOM)
-                // along with its exact on-screen pixel rect so compositing aligns 1:1 with the display.
-                val fullBmp = captureFullWebViewBitmap(activeWv)
-                val loc = IntArray(2)
-                activeWv.getLocationOnScreen(loc)
-                val screenRect = if (activeWv.width > 0 && activeWv.height > 0) {
-                    Rect(loc[0], loc[1], loc[0] + activeWv.width, loc[1] + activeWv.height)
-                } else {
-                    null
-                }
-                activeWv.evaluateJavascript(
-                    "window.__PENPAANYWHERE_CAPTURE_OVERLAY__ ? window.__PENPAANYWHERE_CAPTURE_OVERLAY__() : null;",
-                ) { raw ->
-                    if (raw == null || raw == "null") {
-                        fullBmp?.recycle()
-                        cb(false, null)
-                        return@evaluateJavascript
-                    }
-                    try {
-                        val obj = JSONObject(raw)
-                        val active = obj.optBoolean("active", false)
-                        val dataUrl = obj.optString("dataUrl", "").ifBlank { null }
-                        if (!active) {
-                            fullBmp?.recycle()
-                            cb(false, null)
-                        } else {
-                            cb(true, ScreenshotCompositeManager.OverlaySnapshot(fullBmp, dataUrl, screenRect))
-                        }
-                    } catch (_: Exception) {
-                        fullBmp?.recycle()
-                        cb(false, null)
-                    }
-                }
-            },
-            onShowFirstTimePrompt = { fileName ->
-                val quoted = JSONObject.quote(fileName)
-                webView?.evaluateJavascript(
-                    "window.__PENPAANYWHERE_ON_SCREENSHOT_PROMPT__ && window.__PENPAANYWHERE_ON_SCREENSHOT_PROMPT__($quoted);",
-                    null,
-                )
-            },
-            onStatusChanged = { statusJson ->
-                webView?.evaluateJavascript(
-                    "window.__PENPAANYWHERE_ON_SCREENSHOT_STATUS__ && window.__PENPAANYWHERE_ON_SCREENSHOT_STATUS__($statusJson);",
-                    null,
-                )
-            },
-        ).also { it.start() }
-
         mainHandler.postDelayed({
             Log.i(
                 "PenpaAnywhereWeb",
@@ -548,23 +476,6 @@ class OverlayService : Service() {
                 "window.__PENPAANYWHERE_APPLY_SAFE_INSETS__ && window.__PENPAANYWHERE_APPLY_SAFE_INSETS__($json);",
                 null,
             )
-        }
-    }
-
-    private fun captureFullWebViewBitmap(wv: WebView): Bitmap? {
-        val w = wv.width
-        val h = wv.height
-        if (w <= 0 || h <= 0) return null
-        return try {
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            bmp.eraseColor(Color.TRANSPARENT)
-            val canvas = Canvas(bmp)
-            canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
-            wv.draw(canvas)
-            bmp
-        } catch (e: Exception) {
-            Log.w("PenpaAnywhereWeb", "captureFullWebViewBitmap failed: ${e.message}")
-            null
         }
     }
 
@@ -971,8 +882,6 @@ class OverlayService : Service() {
         pendingFlushRunnable = null
         pendingFlushToken = null
         mainHandler.removeCallbacks(reapplyTouchRegionsRunnable)
-        screenshotManager?.stop()
-        screenshotManager = null
         ImagePickerActivity.onImagePicked = null
         barProxy?.detach()
         dockProxy?.detach()
