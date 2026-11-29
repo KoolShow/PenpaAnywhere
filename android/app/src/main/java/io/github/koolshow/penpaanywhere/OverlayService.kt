@@ -9,8 +9,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
@@ -190,13 +188,11 @@ class OverlayService : Service() {
     private lateinit var webLayoutParams: WindowManager.LayoutParams
     private var rootContainer: FrameLayout? = null
     private var webView: WebView? = null
-    private var screenshotManager: ScreenshotCompositeManager? = null
 
     // Legacy proxies only used on Android < 13 (API < 33)
     private var boardProxy: TouchProxyWindow? = null
     private var dockProxy: TouchProxyWindow? = null
-    private var layersProxy: TouchProxyWindow? = null
-    private var toolbarProxy: TouchProxyWindow? = null
+    private val extraUiProxies = ArrayList<TouchProxyWindow>()
     private var barProxy: TouchProxyWindow? = null
 
     private var regionPassthroughEnabled = true
@@ -212,9 +208,14 @@ class OverlayService : Service() {
     private var lastQuads: List<List<PointF>> = emptyList()
     private var lastGizmoQuad: List<PointF> = emptyList()
     private var lastCornerPts: List<PointF> = emptyList()
+    private var lastExclusionsJson: JSONArray? = null
     private var lastScaleX = 1f
+    private var lastScaleY = 1f
     private var lastPayloadJson: String? = null
     private var storageFlushedForStop = false
+    private var flushSeq: Long = 0L
+    private var pendingFlushToken: String? = null
+    private var pendingFlushRunnable: Runnable? = null
     @Volatile
     private var lastSafeInsetsJson: String = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0}"
 
@@ -271,6 +272,13 @@ class OverlayService : Service() {
         overlayContext = createOverlayUiContext()
         val bundleJson = Md3DynamicColorProvider.exportDualTokensJson(overlayContext, newConfig)
         mainHandler.post {
+            rootContainer?.let { root ->
+                try {
+                    windowManager.updateViewLayout(root, webLayoutParams)
+                } catch (_: Exception) {
+                }
+                ViewCompat.requestApplyInsets(root)
+            }
             webView?.evaluateJavascript(
                 "window.__PENPAANYWHERE_APPLY_ANDROID_THEME_BUNDLE__ && window.__PENPAANYWHERE_APPLY_ANDROID_THEME_BUNDLE__($bundleJson);",
                 null,
@@ -361,18 +369,6 @@ class OverlayService : Service() {
             onGetSafeAreaInsets = {
                 lastSafeInsetsJson
             },
-            onGetScreenshotCompositeStatus = {
-                screenshotManager?.getStatusJson() ?: "{}"
-            },
-            onSetScreenshotCompositeEnabled = { enabled ->
-                mainHandler.post { screenshotManager?.setEnabled(enabled) }
-            },
-            onRespondScreenshotPrompt = { choice ->
-                mainHandler.post { screenshotManager?.respondToFirstTimePrompt(choice) }
-            },
-            onRequestAllFilesPermission = {
-                mainHandler.post { screenshotManager?.requestWritePermissionFromUi() }
-            },
             onSwitchToImageActivity = {
                 mainHandler.post { switchToImageActivity() }
             },
@@ -392,6 +388,9 @@ class OverlayService : Service() {
             },
             onPickImage = {
                 mainHandler.post { launchImagePicker() }
+            },
+            onNotifyFlushComplete = { token ->
+                mainHandler.post { completePendingFlush(token) }
             },
         )
 
@@ -427,8 +426,6 @@ class OverlayService : Service() {
         if (!useNativeTouchMask) {
             boardProxy = TouchProxyWindow("board").also { it.attach() }
             dockProxy = TouchProxyWindow("dock").also { it.attach() }
-            layersProxy = TouchProxyWindow("layers").also { it.attach() }
-            toolbarProxy = TouchProxyWindow("toolbar").also { it.attach() }
             barProxy = TouchProxyWindow("bar").also { it.attach() }
         }
 
@@ -449,63 +446,6 @@ class OverlayService : Service() {
         wv.resumeTimers()
         wv.loadUrl(OverlayWebViewFactory.ENTRY_URL)
 
-        screenshotManager = ScreenshotCompositeManager(
-            context = this,
-            captureOverlayAsync = { cb ->
-                val activeWv = webView
-                if (activeWv == null) {
-                    cb(false, null)
-                    return@ScreenshotCompositeManager
-                }
-                // Capture the full overlay WebView (control bar, Penpa+ dock, SVG handles, DOM)
-                // along with its exact on-screen pixel rect so compositing aligns 1:1 with the display.
-                val fullBmp = captureFullWebViewBitmap(activeWv)
-                val loc = IntArray(2)
-                activeWv.getLocationOnScreen(loc)
-                val screenRect = if (activeWv.width > 0 && activeWv.height > 0) {
-                    Rect(loc[0], loc[1], loc[0] + activeWv.width, loc[1] + activeWv.height)
-                } else {
-                    null
-                }
-                activeWv.evaluateJavascript(
-                    "window.__PENPAANYWHERE_CAPTURE_OVERLAY__ ? window.__PENPAANYWHERE_CAPTURE_OVERLAY__() : null;",
-                ) { raw ->
-                    if (raw == null || raw == "null") {
-                        fullBmp?.recycle()
-                        cb(false, null)
-                        return@evaluateJavascript
-                    }
-                    try {
-                        val obj = JSONObject(raw)
-                        val active = obj.optBoolean("active", false)
-                        val dataUrl = obj.optString("dataUrl", "").ifBlank { null }
-                        if (!active) {
-                            fullBmp?.recycle()
-                            cb(false, null)
-                        } else {
-                            cb(true, ScreenshotCompositeManager.OverlaySnapshot(fullBmp, dataUrl, screenRect))
-                        }
-                    } catch (_: Exception) {
-                        fullBmp?.recycle()
-                        cb(false, null)
-                    }
-                }
-            },
-            onShowFirstTimePrompt = { fileName ->
-                val quoted = JSONObject.quote(fileName)
-                webView?.evaluateJavascript(
-                    "window.__PENPAANYWHERE_ON_SCREENSHOT_PROMPT__ && window.__PENPAANYWHERE_ON_SCREENSHOT_PROMPT__($quoted);",
-                    null,
-                )
-            },
-            onStatusChanged = { statusJson ->
-                webView?.evaluateJavascript(
-                    "window.__PENPAANYWHERE_ON_SCREENSHOT_STATUS__ && window.__PENPAANYWHERE_ON_SCREENSHOT_STATUS__($statusJson);",
-                    null,
-                )
-            },
-        ).also { it.start() }
-
         mainHandler.postDelayed({
             Log.i(
                 "PenpaAnywhereWeb",
@@ -518,9 +458,11 @@ class OverlayService : Service() {
 
     private fun updateSafeAreaInsetsFromView(view: View, insets: WindowInsetsCompat) {
         val sys = insets.getInsets(
-            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+            WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or
+                WindowInsetsCompat.Type.ime(),
         )
-        val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val density = overlayContext.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
         val topCss = (sys.top / density).roundToInt().coerceAtLeast(0)
         val rightCss = (sys.right / density).roundToInt().coerceAtLeast(0)
         val bottomCss = (sys.bottom / density).roundToInt().coerceAtLeast(0)
@@ -534,23 +476,6 @@ class OverlayService : Service() {
                 "window.__PENPAANYWHERE_APPLY_SAFE_INSETS__ && window.__PENPAANYWHERE_APPLY_SAFE_INSETS__($json);",
                 null,
             )
-        }
-    }
-
-    private fun captureFullWebViewBitmap(wv: WebView): Bitmap? {
-        val w = wv.width
-        val h = wv.height
-        if (w <= 0 || h <= 0) return null
-        return try {
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            bmp.eraseColor(Color.TRANSPARENT)
-            val canvas = Canvas(bmp)
-            canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
-            wv.draw(canvas)
-            bmp
-        } catch (e: Exception) {
-            Log.w("PenpaAnywhereWeb", "captureFullWebViewBitmap failed: ${e.message}")
-            null
         }
     }
 
@@ -591,12 +516,14 @@ class OverlayService : Service() {
             val nextForce = json.optBoolean("forceClickThrough", false)
             calibrating = json.optBoolean("calibrating", true)
 
-            val vw = json.optDouble("viewportW", 0.0).takeIf { it > 0 } ?: 1.0
-            val vh = json.optDouble("viewportH", 0.0).takeIf { it > 0 } ?: 1.0
+            val rawVw = json.optDouble("viewportW", 0.0)
+            val rawVh = json.optDouble("viewportH", 0.0)
+            val density = overlayContext.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
 
-            val scaleX = if (wv.width > 0) (wv.width.toDouble() / vw).toFloat() else resources.displayMetrics.density
-            val scaleY = if (wv.height > 0) (wv.height.toDouble() / vh).toFloat() else resources.displayMetrics.density
+            val scaleX = if (wv.width > 0 && rawVw > 1.0) (wv.width.toDouble() / rawVw).toFloat() else density
+            val scaleY = if (wv.height > 0 && rawVh > 1.0) (wv.height.toDouble() / rawVh).toFloat() else density
             lastScaleX = scaleX
+            lastScaleY = scaleY
 
             val barPad = if (useNativeTouchMask) 2 else 6
             val dockPad = if (useNativeTouchMask) 2 else 4
@@ -626,6 +553,7 @@ class OverlayService : Service() {
             lastQuads = parsedQuads
             lastGizmoQuad = parseCssPoints(json.optJSONArray("gizmoQuad"), scaleX, scaleY)
             lastCornerPts = parseCssPoints(json.optJSONArray("corners"), scaleX, scaleY)
+            lastExclusionsJson = json.optJSONArray("systemGestureExclusions")
 
             val flagsChanged = (nextPassthrough != regionPassthroughEnabled) || (nextForce != forceClickThrough)
             regionPassthroughEnabled = nextPassthrough
@@ -634,6 +562,14 @@ class OverlayService : Service() {
                 updateWebWindowFlags()
             }
             applyTouchRegions()
+            rootContainer?.let { root ->
+                OverlayWebViewFactory.applySystemGestureExclusions(
+                    root,
+                    if (forceClickThrough) null else lastExclusionsJson,
+                    lastScaleX,
+                    lastScaleY,
+                )
+            }
             if (flagsChanged) {
                 // Re-apply after updateViewLayout's scheduled traversal so WMS/SurfaceFlinger never keeps stale bounds
                 scheduleReapplyTouchRegions()
@@ -651,17 +587,21 @@ class OverlayService : Service() {
         if (!regionPassthroughEnabled) {
             boardProxy?.updateRect(null)
             dockProxy?.updateRect(null)
-            layersProxy?.updateRect(null)
-            toolbarProxy?.updateRect(null)
+            extraUiProxies.forEach { it.updateRect(null) }
             barProxy?.updateRect(null)
             return
+        }
+        val activeUiCount = lastUiRects.size.coerceAtMost(16)
+        while (extraUiProxies.size < activeUiCount) {
+            extraUiProxies.add(TouchProxyWindow("ui_${extraUiProxies.size}").also { it.attach() })
         }
         // PenpaDockWindow, LayersWindow, ElementToolbar & ControlBar never pass through;
         // only boardProxy is excluded when grid element passThrough is enabled.
         boardProxy?.updateRect(if (forceClickThrough) null else lastBoardRect)
         dockProxy?.updateRect(lastDockRect)
-        layersProxy?.updateRect(lastUiRects.getOrNull(0))
-        toolbarProxy?.updateRect(lastUiRects.getOrNull(1))
+        for (i in extraUiProxies.indices) {
+            extraUiProxies[i].updateRect(if (i < activeUiCount) lastUiRects[i] else null)
+        }
         barProxy?.updateRect(lastBarRect)
     }
 
@@ -760,8 +700,55 @@ class OverlayService : Service() {
         sc.setTouchableRegion(mask)
     }
 
+    private fun completePendingFlush(token: String) {
+        if (pendingFlushToken != token) return
+        val action = pendingFlushRunnable ?: return
+        pendingFlushToken = null
+        pendingFlushRunnable = null
+        mainHandler.removeCallbacks(action)
+        action.run()
+    }
+
+    private fun runAfterDeterministicFlush(onReady: () -> Unit) {
+        val wv = webView
+        if (wv == null) {
+            onReady()
+            return
+        }
+        val token = "os_${++flushSeq}"
+        var done = false
+        val finish = Runnable {
+            if (!done) {
+                done = true
+                if (pendingFlushToken == token) {
+                    pendingFlushToken = null
+                    pendingFlushRunnable = null
+                }
+                storageFlushedForStop = true
+                try {
+                    CookieManager.getInstance().flush()
+                } catch (_: Exception) {
+                }
+                onReady()
+            }
+        }
+        pendingFlushToken = token
+        pendingFlushRunnable = finish
+        mainHandler.postDelayed(finish, 2500)
+        val quoted = JSONObject.quote(token)
+        try {
+            wv.evaluateJavascript(
+                "if (window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__) { window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__($quoted); } else { window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__(); window.AndroidOverlay && window.AndroidOverlay.notifyFlushComplete && window.AndroidOverlay.notifyFlushComplete($quoted); }",
+                null,
+            )
+        } catch (_: Exception) {
+            mainHandler.removeCallbacks(finish)
+            finish.run()
+        }
+    }
+
     private fun switchToImageActivity() {
-        val launch = Runnable {
+        runAfterDeterministicFlush {
             val intent = Intent(this, MainActivity::class.java).apply {
                 putExtra(MainActivity.EXTRA_OPEN_IMAGE_MODE, true)
                 addFlags(
@@ -772,38 +759,16 @@ class OverlayService : Service() {
             }
             try {
                 startActivity(intent)
-            } catch (_: Exception) {
+                stopSelf()
+            } catch (e: Exception) {
+                Log.e("PenpaAnywhereWeb", "Failed to start Image mode MainActivity", e)
+                storageFlushedForStop = false
+                Toast.makeText(
+                    overlayContext,
+                    getString(R.string.toast_switch_image_mode_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
-            stopSelf()
-        }
-        val wv = webView
-        if (wv == null) {
-            launch.run()
-            return
-        }
-        var done = false
-        val finish = Runnable {
-            if (!done) {
-                done = true
-                storageFlushedForStop = true
-                try {
-                    CookieManager.getInstance().flush()
-                } catch (_: Exception) {
-                }
-                launch.run()
-            }
-        }
-        mainHandler.postDelayed(finish, 180)
-        try {
-            wv.evaluateJavascript(
-                "window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__();",
-            ) {
-                mainHandler.removeCallbacks(finish)
-                finish.run()
-            }
-        } catch (_: Exception) {
-            mainHandler.removeCallbacks(finish)
-            finish.run()
         }
     }
 
@@ -906,52 +871,25 @@ class OverlayService : Service() {
     }
 
     private fun flushWebStorageAndStop() {
-        val wv = webView
-        if (wv == null) {
+        runAfterDeterministicFlush {
             stopSelf()
-            return
-        }
-        var stopped = false
-        val doStop = Runnable {
-            if (!stopped) {
-                stopped = true
-                storageFlushedForStop = true
-                try {
-                    CookieManager.getInstance().flush()
-                } catch (_: Exception) {
-                }
-                stopSelf()
-            }
-        }
-        mainHandler.postDelayed(doStop, 150)
-        try {
-            wv.evaluateJavascript(
-                "window.__PENPAANYWHERE_FLUSH_STORAGE__ && window.__PENPAANYWHERE_FLUSH_STORAGE__();",
-            ) {
-                mainHandler.removeCallbacks(doStop)
-                doStop.run()
-            }
-        } catch (_: Exception) {
-            mainHandler.removeCallbacks(doStop)
-            doStop.run()
         }
     }
 
     override fun onDestroy() {
         isRunning = false
+        pendingFlushRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingFlushRunnable = null
+        pendingFlushToken = null
         mainHandler.removeCallbacks(reapplyTouchRegionsRunnable)
-        screenshotManager?.stop()
-        screenshotManager = null
         ImagePickerActivity.onImagePicked = null
         barProxy?.detach()
         dockProxy?.detach()
-        layersProxy?.detach()
-        toolbarProxy?.detach()
+        extraUiProxies.forEach { it.detach() }
+        extraUiProxies.clear()
         boardProxy?.detach()
         barProxy = null
         dockProxy = null
-        layersProxy = null
-        toolbarProxy = null
         boardProxy = null
         rootContainer?.let { root ->
             try {

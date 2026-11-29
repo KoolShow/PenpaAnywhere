@@ -1,4 +1,6 @@
 import { ref } from 'vue';
+import { getOpenerSharedHost } from './sharedHost';
+import { getExpectedWindowLabel } from './windowRole';
 
 export interface SafeAreaInsets {
   top: number;
@@ -17,7 +19,7 @@ export const safeAreaInsets = ref<SafeAreaInsets>({
 let nativeOverrideActive = false;
 
 function sanitizeInset(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 400 ? Math.round(v) : 0;
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.min(800, Math.round(v)) : 0;
 }
 
 function applyInsetsToDom(insets: SafeAreaInsets) {
@@ -109,26 +111,13 @@ export function initSafeAreaBridge(): void {
   // 2. Tauri Desktop (Windows / macOS): read work-area taskbar/dock insets & subscribe to updates
   if (window.__TAURI_INTERNALS__) {
     void (async () => {
-      // Inside a same-renderer linked child window (`overlay-*`), route IPC & events through
-      // `main`'s SharedMultiMonitorHost (critical on macOS WKWebView where `wry` shares `main`'s
-      // WKUserContentController and skips child IPC handlers).
-      const opener = (() => {
-        try {
-          const op = window.opener as Window | null;
-          return op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__
-            ? op.__PENPA_SHARED_HOST__
-            : null;
-        } catch {
-          return null;
-        }
-      })();
+      const opener = getOpenerSharedHost();
       if (opener) {
-        const params = new URLSearchParams(window.location.search);
-        const rawMon = params.get('monitorId') || 'default';
-        const myLabel = `overlay-${rawMon.replace(/[^a-zA-Z0-9_-]/g, '') || 'default'}`;
-        opener.subscribeSafeArea(myLabel, (insets) => {
+        const myLabel = getExpectedWindowLabel();
+        const unsub = opener.subscribeSafeArea(myLabel, (insets) => {
           applySafeAreaInsets(insets, true);
         });
+        window.addEventListener('pagehide', unsub, { once: true });
         try {
           const initial = await opener.invokeCommand<SafeAreaInsets>('get_safe_area_insets', {
             targetLabel: myLabel,
@@ -177,4 +166,6 @@ export function initSafeAreaBridge(): void {
   }
   window.addEventListener('resize', refreshEnv);
   window.addEventListener('orientationchange', refreshEnv);
+  window.visualViewport?.addEventListener('resize', refreshEnv);
+  window.screen?.orientation?.addEventListener?.('change', refreshEnv);
 }

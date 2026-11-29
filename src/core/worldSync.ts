@@ -1,208 +1,149 @@
 import type { Point2D } from './homography';
-import type { CropDraft, ElementGroup, GridElement, QuadMode, WorldElement } from './canvasItems';
-import type { GridBoundsNormalized } from './penpaBridge';
-import type { ButtonDisplayMode, PersistedDockState } from './storage';
-import type { MonitorDescriptor, WorkspaceMode } from './world';
-import type { UnavailableReasonKey } from '../components/ControlBar.vue';
+import type {
+  ElementGroup,
+  GridElement,
+  ImageElement,
+  MediaCrop,
+} from './canvasItems';
+import type { BlendRenderMode } from './webglOverlay';
+import type { ButtonDisplayMode, PersistedBarState, ThemeMode } from './storage';
+import type { AppLocale } from './i18n';
+import type { MonitorDescriptor } from './world';
+import type { UnavailableReasonKey } from './unavailable';
+import type { HotkeyBinding } from './hotkey';
 
-export interface SerializedWorldElementBase {
-  id: string;
-  kind: WorldElement['kind'];
-  worldId: string;
-  label: string;
+export type SerializedGridElement = Omit<GridElement, 'corners'> & {
   corners: [Point2D, Point2D, Point2D, Point2D];
-  quadMode: QuadMode;
-  crop: WorldElement['crop'];
-  zIndex: number;
-  visible: boolean;
-  locked: boolean;
-  passThrough: boolean;
+};
+
+export type SerializedImageElement = Omit<ImageElement, 'corners'> & {
+  corners: [Point2D, Point2D, Point2D, Point2D];
+};
+
+export type SerializedWorldElement = SerializedGridElement | SerializedImageElement;
+
+export interface HostToastState {
+  message: string;
+  key: number;
 }
 
-export interface SerializedGridElement extends SerializedWorldElementBase {
-  kind: 'grid';
-  blendMode: GridElement['blendMode'];
-  opacity: number;
-  enhanceOpacity: boolean;
-  dockVisible: boolean;
-}
-
-export interface SerializedImageElement extends SerializedWorldElementBase {
-  kind: 'image';
-  naturalW: number;
-  naturalH: number;
-}
-
-export interface SerializedScreenElement extends SerializedWorldElementBase {
-  kind: 'screen';
-  streamId: string;
-  naturalW: number;
-  naturalH: number;
-  sourceWindowLabel: string;
-}
-
-export type SerializedWorldElement =
-  | SerializedGridElement
-  | SerializedImageElement
-  | SerializedScreenElement;
-
+/**
+ * In-memory snapshot of world state shared by reference across same-renderer linked windows
+ * (`main` -> `overlay-*` viewports) via `SharedMultiMonitorHost`.
+ * Never JSON-serialized over IPC.
+ */
 export interface WorldStateSnapshot {
-  rev: number;
-  coordMode: 'physical' | 'dip';
+  version: number;
+  coordMode: 'desktop' | 'dip';
   monitors: MonitorDescriptor[];
   mainMonitorId: string | null;
   activeControlBarMonitorId: string | null;
   modalMonitorId: string | null;
-  settingsOpen: boolean;
-  highlightSettingKey: 'overlayFullCanvas' | null;
-  highlightSettingTick: number;
-  customCssEnabled: boolean;
-  customCss: string;
-  unavailableReasonKey: UnavailableReasonKey | null;
-  backdropMode: WorkspaceMode;
-  fullCanvasEnabled: boolean;
   multiMonitorEnabled: boolean;
-  layersVisible: boolean;
+  workspaceMode: 'overlay' | 'canvas';
+  overlayFullCanvas: boolean;
   alwaysOnTop: boolean;
-  canScreenCapture: boolean;
-  canSwitchOverlay: boolean;
   elements: SerializedWorldElement[];
   groups: ElementGroup[];
   selectedTargetIds: string[];
-  activeDraggingElementIds: string[];
-  hoveredLockedId: string | null;
-  toolbarHiddenTargetIds: string[];
-  cropDraft: CropDraft | null;
   focusedDockId: string | null;
-  buttonDisplayMode: ButtonDisplayMode;
+  activeCropTargetId: string | null;
+  hoveredLockedId: string | null;
+  activeDraggingElementIds: string[];
   globalScale: number;
-  penpaScale: number;
-  penpaBlurOpacity: number;
-  showUnavailableOptions: boolean;
-  gridBoundsById: Record<string, GridBoundsNormalized>;
-  /** targetId (element or group ID) -> attached OS window title (Desktop Overlay mode only) */
+  buttonDisplayMode: ButtonDisplayMode;
+  locale: AppLocale;
+  themeMode: ThemeMode;
+  dynamicColor: boolean;
+  dynamicColorSupported: boolean;
+  customHue: number;
+  settingsOpen: boolean;
+  scaleWindowOpen: boolean;
+  hotkeyWindowOpen: boolean;
+  simpleOverlayResetHotkey: HotkeyBinding | null;
+  highlightSettingTick: number;
+  unavailableReasonKey: UnavailableReasonKey | null;
+  barByMonitor: Record<string, PersistedBarState>;
   attachedTargets: Record<string, string>;
+  hiddenAttachedTargetIds: string[];
+  hostToast: HostToastState | null;
 }
 
+/**
+ * High-frequency geometry delta broadcast during drag/resize/attached-window moves.
+ */
 export interface WorldGeometryDelta {
-  rev: number;
-  cornersById: Record<string, [Point2D, Point2D, Point2D, Point2D]>;
+  elements: Array<{
+    id: string;
+    corners: [Point2D, Point2D, Point2D, Point2D];
+  }>;
 }
 
-export interface RemoteGridFrame {
-  rgba: Uint8Array;
-  width: number;
-  height: number;
-  seq: number;
-}
-
-export type PenpaPointerType = 'down' | 'move' | 'up' | 'out' | 'contextmenu';
-
-export interface PenpaPointerOpts {
-  button?: number;
-  buttons?: number;
-  ctrlKey?: boolean;
-  shiftKey?: boolean;
-  altKey?: boolean;
-  metaKey?: boolean;
-}
-
-export type PenpaInputMessage =
-  | {
-      type: 'pointer';
-      eventType: PenpaPointerType;
-      u: number;
-      v: number;
-      opts?: PenpaPointerOpts;
-    }
-  | {
-      type: 'key';
-      eventType: 'keydown' | 'keyup';
-      key: string;
-      code: string;
-      keyCode: number;
-      ctrlKey: boolean;
-      shiftKey: boolean;
-      altKey: boolean;
-      metaKey: boolean;
-      repeat: boolean;
-    }
-  | {
-      type: 'sync-theme';
-      tokens: Record<string, string>;
-      customCss: string;
-      lang: 'ZH' | 'EN' | 'JP';
-    }
-  | { type: 'save-draft' }
-  | { type: 'suppress-draft' }
-  | { type: 'force-redraw' };
-
+/**
+ * Authoritative command dispatched synchronously from a linked child window (`overlay-*` / `dock-*`)
+ * into `main`'s `SharedMultiMonitorHost`.
+ */
 export type WorldCommand =
-  | { type: 'request-snapshot'; fromLabel?: string }
-  | { type: 'select'; id: string | null; additive?: boolean }
-  | { type: 'focus-multi-member'; id: string }
-  | { type: 'move-start'; leafId: string; startPhys?: Point2D }
-  | { type: 'translate-by'; leafId: string; dxWorld: number; dyWorld: number }
-  | { type: 'move-end' }
-  | { type: 'resize-start'; id: string }
-  | { type: 'resize-end' }
-  | { type: 'update-target'; id: string; patch: Partial<WorldElement> }
-  | { type: 'update-quad-mode'; id: string; mode: QuadMode }
-  | { type: 'reset-size'; id: string }
-  | { type: 'start-crop'; id: string }
-  | { type: 'update-crop-draft'; draft: CropDraft }
-  | { type: 'commit-crop' }
-  | { type: 'cancel-crop' }
-  | { type: 'group-selected' }
-  | { type: 'ungroup-target'; id: string }
-  | { type: 'toggle-visible'; ids: string[]; source: 'toolbar' | 'layers' }
-  | { type: 'toggle-passthrough'; id: string }
-  | { type: 'toggle-dock'; ids: string[] }
-  | { type: 'bring-front'; ids: string[] }
-  | { type: 'send-back'; ids: string[] }
-  | { type: 'remove-targets'; ids: string[] }
-  | { type: 'lock-targets'; ids: string[] }
-  | { type: 'unlock-target'; id: string }
-  | { type: 'toggle-attach-window'; ids: string[] }
-  | { type: 'draw-interact'; gridId: string }
-  | { type: 'penpa-pointer'; gridId: string; eventType: PenpaPointerType; u: number; v: number; opts?: PenpaPointerOpts }
-  | { type: 'penpa-key'; gridId?: string; eventType: 'keydown' | 'keyup'; key: string; code: string; keyCode: number; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean; repeat: boolean }
-  | { type: 'dock-ready'; gridId: string }
-  | { type: 'dock-activate'; gridId: string }
-  | { type: 'dock-rename'; gridId: string; label: string }
-  | { type: 'dock-visible'; gridId: string; visible: boolean }
-  | { type: 'dock-render-patch'; gridId: string; patch: Partial<Pick<GridElement, 'blendMode' | 'opacity' | 'enhanceOpacity'>> }
-  | { type: 'dock-state-change'; gridId: string; state: PersistedDockState }
-  | { type: 'dock-clone'; gridId: string; penpaParam: string }
-  | { type: 'dock-grid-bounds'; gridId: string; bounds: GridBoundsNormalized }
-  | { type: 'dock-unavailable'; key: UnavailableReasonKey }
-  | { type: 'dock-preview-image'; dataUrl: string; filename: string; mimeType: string }
-  | { type: 'dock-download'; filename: string; mimeType: string; base64Data: string }
-  | { type: 'update-natural-size'; id: string; w: number; h: number }
-  | { type: 'add-grid' }
-  | { type: 'add-image' }
-  | { type: 'add-screen' }
-  | { type: 'set-layers-visible'; visible: boolean }
-  | { type: 'set-always-on-top'; pinned: boolean }
-  | { type: 'set-backdrop-mode'; mode: WorkspaceMode }
-  | { type: 'move-layer-order'; id: string; dir: 'up' | 'down' }
-  | { type: 'rename-target'; id: string; label: string }
-  | { type: 'open-settings'; monitorId?: string; highlight?: 'overlayFullCanvas' | null }
-  | { type: 'close-settings' }
+  | { type: 'select-target'; targetId: string | null; additive?: boolean }
+  | { type: 'clear-selection' }
+  | { type: 'drag-move-start'; targetId: string; startDesktop: Point2D; sourceMonitorId: string }
+  | { type: 'drag-move-end' }
   | {
-      type: 'update-settings';
-      patch: Partial<{
-        customCssEnabled: boolean;
-        customCss: string;
-        buttonDisplayMode: ButtonDisplayMode;
-        globalScale: number;
-        penpaScale: number;
-        penpaBlurOpacity: number;
-        overlayFullCanvas: boolean;
-        multiMonitorEnabled: boolean;
-        showUnavailableOptions: boolean;
-      }>;
+      type: 'update-corners';
+      targetId: string;
+      corners: [Point2D, Point2D, Point2D, Point2D];
+      commit?: boolean;
     }
+  | { type: 'commit-corners'; targetId: string }
+  | { type: 'start-crop'; targetId: string }
+  | { type: 'finish-crop' }
+  | { type: 'update-crop'; targetId: string; crop: MediaCrop }
+  | { type: 'reset-crop'; targetId: string }
+  | { type: 'lock-targets'; targetIds: string[] }
+  | { type: 'unlock-targets'; targetIds: string[] }
+  | { type: 'toggle-visible'; targetIds: string[] }
+  | { type: 'toggle-passthrough'; targetIds: string[] }
+  | { type: 'toggle-quad-mode'; targetIds: string[] }
+  | { type: 'set-opacity'; targetIds: string[]; opacity: number }
+  | { type: 'set-blend-mode'; targetIds: string[]; mode: BlendRenderMode }
+  | { type: 'toggle-enhance-opacity'; targetIds: string[] }
+  | { type: 'toggle-dock'; targetIds: string[] }
+  | { type: 'dock-visible'; gridId: string; visible: boolean }
+  | { type: 'dock-focus'; gridId: string }
+  | { type: 'rename-target'; targetId: string; label: string }
+  | { type: 'move-up'; targetId: string }
+  | { type: 'move-down'; targetId: string }
+  | { type: 'reorder-element'; id: string; targetDisplayIndex: number }
+  | { type: 'group-targets'; targetIds: string[] }
+  | { type: 'ungroup-target'; groupId: string }
+  | { type: 'remove-targets'; targetIds: string[] }
+  | { type: 'reset-size'; targetIds: string[] }
+  | { type: 'add-grid'; monitorId?: string }
+  | { type: 'add-image'; monitorId?: string }
+  | { type: 'set-workspace-mode'; mode: 'overlay' | 'canvas' }
+  | { type: 'toggle-always-on-top' }
+  | { type: 'open-settings'; monitorId?: string }
+  | { type: 'close-settings' }
+  | { type: 'open-global-scale'; monitorId?: string }
+  | { type: 'close-global-scale' }
+  | { type: 'open-hotkeys'; monitorId?: string }
+  | { type: 'close-hotkeys' }
+  | { type: 'set-reset-hotkey'; binding: HotkeyBinding | null }
+  | { type: 'reset-simple-overlay-workspace' }
+  | { type: 'set-multi-monitor-enabled'; enabled: boolean }
+  | { type: 'set-overlay-full-canvas'; enabled: boolean }
+  | { type: 'set-global-scale'; scale: number }
+  | { type: 'set-button-display-mode'; mode: ButtonDisplayMode }
+  | { type: 'set-locale'; locale: AppLocale }
+  | { type: 'set-theme-mode'; mode: ThemeMode }
+  | { type: 'set-dynamic-color'; enabled: boolean }
+  | { type: 'set-custom-hue'; hue: number }
+  | { type: 'show-unavailable'; key: UnavailableReasonKey; monitorId?: string }
   | { type: 'close-unavailable' }
-  | { type: 'bar-state-change'; monitorId?: string; state: { xRatio: number; yRatio: number; compact: boolean } }
-  | { type: 'close-overlay' };
+  | { type: 'close-app' }
+  | { type: 'bar-state-change'; monitorId: string; state: PersistedBarState }
+  | { type: 'bar-interaction-lock'; locked: boolean }
+  | { type: 'set-hover-locked'; targetId: string | null }
+  | { type: 'grid-draw-interact'; gridId: string }
+  | { type: 'toggle-attach'; targetIds: string[]; monitorId?: string }
+  | { type: 'detach-targets'; targetIds: string[] };

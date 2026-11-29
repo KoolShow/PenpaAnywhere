@@ -1,6 +1,6 @@
 {
   "name": "penpaanywhere",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
+    "test": "vitest run",
     "sync:penpa": "node scripts/sync-penpa.mjs",
     "sync:android": "node scripts/sync-android-assets.mjs",
     "tauri": "tauri",
@@ -25,6 +26,7 @@
     "@vitejs/plugin-vue": "^5.2.1",
     "typescript": "^5.8.2",
     "vite": "^6.2.0",
+    "vitest": "^5.1.2",
     "vue-tsc": "^2.2.8"
   }
 }

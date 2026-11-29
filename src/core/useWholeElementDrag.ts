@@ -38,7 +38,6 @@ export function useWholeElementDrag(options: {
   getElement: () => WorldElement;
   getCropDraft: () => CropDraft | null;
   getViewport: () => WorldViewportTransform;
-  isWorldBounded: () => boolean;
   onUpdateCorners?: (id: string, corners: [Point2D, Point2D, Point2D, Point2D]) => void;
   onMoveStart?: (id: string) => void;
   onTranslateBy?: (id: string, dxWorld: number, dyWorld: number) => void;
@@ -56,11 +55,6 @@ export function useWholeElementDrag(options: {
     if (notifyMoveFinish && prev.mode === 'move') {
       options.onMoveFinish?.(prev.moved);
     }
-  }
-
-  function clampDelta(dx: number, dy: number): { dx: number; dy: number } {
-    // Elements are allowed to move freely outside the viewport in all modes
-    return { dx, dy };
   }
 
   function beginDrag(e: PointerEvent) {
@@ -122,7 +116,8 @@ export function useWholeElementDrag(options: {
     if (!session.moved && Math.hypot(clientDx, clientDy) >= 3) {
       session.moved = true;
     }
-    const { dx, dy } = clampDelta(rawDx, rawDy);
+    const dx = rawDx;
+    const dy = rawDy;
     if (options.onTranslateBy) {
       options.onTranslateBy(options.getElement().id, dx, dy);
       return;

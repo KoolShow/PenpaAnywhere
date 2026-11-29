@@ -1,10 +1,12 @@
+import { getOpenerSharedHost, invokeTauri } from './sharedHost';
+
 export type RuntimePlatform = 'tauri' | 'android-overlay' | 'android-app' | 'web';
 
-export interface AndroidScreenshotCompositeStatus {
-  state: 'unset' | 'enabled' | 'disabled';
-  enabled: boolean;
-  hasReadPermission: boolean;
-  hasWritePermission: boolean;
+export interface SystemGestureExclusionRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 interface AndroidOverlayInterface {
@@ -16,10 +18,6 @@ interface AndroidOverlayInterface {
   getDynamicColorTokens?: () => string;
   getDynamicColorBundle?: () => string;
   getSafeAreaInsets?: () => string;
-  getScreenshotCompositeStatus?: () => string;
-  setScreenshotCompositeEnabled?: (enabled: boolean) => void;
-  respondScreenshotPrompt?: (choice: 'enable' | 'dismiss' | 'later') => void;
-  requestAllFilesPermission?: () => void;
   switchToImageActivity?: () => void;
   switchToOverlayService?: () => void;
   openExternalUrl?: (url: string) => void;
@@ -27,6 +25,7 @@ interface AndroidOverlayInterface {
   copyText?: (text: string) => boolean;
   closeOverlay?: () => void;
   pickImage?: () => void;
+  notifyFlushComplete?: (token: string) => void;
 }
 
 export interface AndroidThemeBundle {
@@ -48,17 +47,25 @@ declare global {
       insets: { top: number; right: number; bottom: number; left: number } | string,
     ) => void;
     __PENPAANYWHERE_FLUSH_STORAGE__?: () => void;
-    __PENPAANYWHERE_CAPTURE_OVERLAY__?: () => { active: boolean; dataUrl: string };
-    __PENPAANYWHERE_ON_SCREENSHOT_PROMPT__?: (fileName: string) => void;
-    __PENPAANYWHERE_ON_SCREENSHOT_STATUS__?: (status: AndroidScreenshotCompositeStatus) => void;
+    __PENPAANYWHERE_FLUSH_ALL_ASYNC__?: (token?: string) => Promise<void>;
     __PENPAANYWHERE_ON_UNAVAILABLE__?: (key: string) => void;
     __PENPAANYWHERE_OPEN_EXTERNAL__?: (url: string) => void;
     __PENPAANYWHERE_DOWNLOAD__?: (filename: string, mimeType: string, base64Data: string) => void;
     __PENPAANYWHERE_PREVIEW_IMAGE__?: (dataUrl: string, filename: string, mimeType: string) => void;
     __PENPAANYWHERE_IS_DEBUG__?: boolean;
     __PENPAANYWHERE_TOGGLE_DEVTOOLS__?: (shouldToggle?: boolean) => boolean;
+    __PENPAANYWHERE_HANDLE_HOTKEY__?: (ev: {
+      key: string;
+      code: string;
+      ctrlKey: boolean;
+      altKey: boolean;
+      shiftKey: boolean;
+      metaKey: boolean;
+      repeat: boolean;
+    }) => boolean;
     __PENPAANYWHERE_ON_IFRAME_INTERACT__?: (gridId?: string) => void;
     __PENPAANYWHERE_CLONE_GRID__?: (sourceGridId: string, penpaParam: string) => void;
+    __PENPAANYWHERE_HANDLE_DROP__?: (dt: DataTransfer | null) => boolean;
   }
 }
 
@@ -87,29 +94,15 @@ export function supportsOsDynamicColor(platform: RuntimePlatform): boolean {
   return platform === 'tauri' || platform === 'android-overlay' || platform === 'android-app';
 }
 
-function getLinkedOpenerHost() {
-  if (typeof window === 'undefined') return null;
-  try {
-    const op = window.opener as Window | null;
-    if (op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__) {
-      return op.__PENPA_SHARED_HOST__;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 export async function setOsWindowTheme(
   mode: 'auto' | 'dark' | 'light',
   dark: boolean,
 ): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
-  // Linked child windows (`overlay-*` / `dock-*`) are always transparent; only `main` updates OS window theme
-  if (getLinkedOpenerHost()) return;
+  // Linked child windows (`overlay-*` / `dock-*`) are always transparent; only `main` updates OS window theme.
+  if (getOpenerSharedHost()) return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_window_theme', { mode, dark });
+    await invokeTauri('set_window_theme', { mode, dark });
   } catch {
     // non-fatal
   }
@@ -146,7 +139,21 @@ export function isAllowedExternalHttpUrl(rawUrl: string): boolean {
   if (!url || url.length > 32768 || /[\s\u0000-\u001F\u007F]/.test(url)) return false;
   try {
     const parsed = new URL(url);
-    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !!parsed.host;
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.host) {
+      return false;
+    }
+    const hostLower = parsed.hostname.toLowerCase();
+    if (
+      hostLower === 'tauri.localhost' ||
+      hostLower.endsWith('.tauri.localhost') ||
+      hostLower === 'appassets.androidplatform.net'
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && window.location?.origin && parsed.origin === window.location.origin) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -157,31 +164,23 @@ export async function openExternalLink(url: string): Promise<void> {
   if (!isAllowedExternalHttpUrl(trimmed)) return;
   const platform = detectPlatform();
   if (platform === 'tauri') {
-    const openerHost = getLinkedOpenerHost();
-    if (openerHost) {
-      try {
-        await openerHost.invokeCommand('open_external_url', { url: trimmed });
-        return;
-      } catch {
-        // fall through
-      }
-    } else {
-      try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('open_external_url', { url: trimmed });
-        return;
-      } catch {
-        // fall through
-      }
+    try {
+      await invokeTauri('open_external_url', { url: trimmed });
+      return;
+    } catch (err) {
+      console.warn('[PenpaAnywhere] open_external_url failed:', err);
+      return;
     }
-  } else if (platform === 'android-overlay' || platform === 'android-app') {
+  }
+  if (platform === 'android-overlay' || platform === 'android-app') {
     try {
       if (window.AndroidOverlay?.openExternalUrl) {
         window.AndroidOverlay.openExternalUrl(trimmed);
         return;
       }
-    } catch {
-      // fall through
+    } catch (err) {
+      console.warn('[PenpaAnywhere] Android openExternalUrl failed:', err);
+      return;
     }
   }
   window.open(trimmed, '_blank', 'noopener,noreferrer');
@@ -195,8 +194,7 @@ export async function saveDownloadedFile(
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const savedName = await invoke<string>('save_download_file', {
+      const savedName = await invokeTauri<string>('save_download_file', {
         filename,
         base64Data,
       });
@@ -242,8 +240,7 @@ export async function setOsClickThrough(ignore: boolean): Promise<void> {
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('set_click_through', { ignore });
+      await invokeTauri('set_click_through', { ignore });
     } catch (err) {
       console.warn('[PenpaAnywhere] Tauri set_click_through failed:', err);
     }
@@ -259,8 +256,7 @@ export async function setOsClickThrough(ignore: boolean): Promise<void> {
 export async function setOsAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_always_on_top', { alwaysOnTop });
+    await invokeTauri('set_always_on_top', { alwaysOnTop });
   } catch (err) {
     console.warn('[PenpaAnywhere] Tauri set_always_on_top failed:', err);
   }
@@ -269,8 +265,7 @@ export async function setOsAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
 export async function setOsFullscreenOverlay(overlay: boolean): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_overlay_window_mode', { overlay });
+    await invokeTauri('set_overlay_window_mode', { overlay });
   } catch (err) {
     console.warn('[PenpaAnywhere] Tauri set_overlay_window_mode failed:', err);
   }
@@ -289,13 +284,21 @@ export async function closeOverlayApp(): Promise<void> {
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('close_app');
+      await invokeTauri('close_app');
     } catch (err) {
       console.warn('[PenpaAnywhere] Tauri close_app failed:', err);
     }
   } else if (platform === 'android-overlay' || platform === 'android-app') {
     window.AndroidOverlay?.closeOverlay?.();
+  }
+}
+
+export function notifyAndroidFlushComplete(token: string): void {
+  if (!token) return;
+  try {
+    window.AndroidOverlay?.notifyFlushComplete?.(token);
+  } catch (err) {
+    console.warn('[PenpaAnywhere] Android notifyFlushComplete failed:', err);
   }
 }
 
@@ -326,14 +329,8 @@ export async function getIsDebugBuild(): Promise<boolean> {
   if (cachedDebugBuild !== null) return cachedDebugBuild;
   const platform = detectPlatform();
   if (platform === 'tauri') {
-    const openerHost = getLinkedOpenerHost();
-    if (openerHost) {
-      cachedDebugBuild = Boolean(openerHost.isDebugBuild());
-      return cachedDebugBuild;
-    }
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      cachedDebugBuild = Boolean(await invoke<boolean>('is_debug_build'));
+      cachedDebugBuild = Boolean(await invokeTauri<boolean>('is_debug_build'));
       return cachedDebugBuild;
     } catch {
       cachedDebugBuild = false;
@@ -356,16 +353,11 @@ export async function getIsDebugBuild(): Promise<boolean> {
 export async function toggleOsDevtools(targetLabel?: string): Promise<boolean> {
   if (detectPlatform() !== 'tauri') return false;
   try {
-    const openerHost = getLinkedOpenerHost();
-    if (openerHost) {
-      return Boolean(
-        await openerHost.invokeCommand<boolean>('toggle_devtools', {
-          targetLabel: targetLabel ?? null,
-        }),
-      );
-    }
-    const { invoke } = await import('@tauri-apps/api/core');
-    return Boolean(await invoke<boolean>('toggle_devtools', { targetLabel: targetLabel ?? null }));
+    return Boolean(
+      await invokeTauri<boolean>('toggle_devtools', {
+        targetLabel: targetLabel ?? null,
+      }),
+    );
   } catch {
     return false;
   }

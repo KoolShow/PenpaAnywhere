@@ -17,6 +17,7 @@ const props = defineProps<{
   viewportTransform: WorldViewportTransform;
   selectedId: string | null;
   buttonDisplayMode: ButtonDisplayMode;
+  spacePanning?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -24,7 +25,6 @@ const emit = defineEmits<{
   (e: 'select', id: string | null): void;
 }>();
 
-const spacePanning = ref(false);
 const isPanning = ref(false);
 const viewportSize = ref({ w: window.innerWidth || 1280, h: window.innerHeight || 800 });
 const backdropEl = ref<HTMLDivElement | null>(null);
@@ -87,7 +87,7 @@ function startPan(e: PointerEvent) {
 }
 
 function onStagePointerDown(e: PointerEvent) {
-  if (e.button === 1 || (e.button === 0 && spacePanning.value)) {
+  if (e.button === 1 || (e.button === 0 && props.spacePanning)) {
     e.preventDefault();
     startPan(e);
     return;
@@ -171,18 +171,7 @@ function resetViewport() {
   emit('update:viewportTransform', { offsetX: 0, offsetY: 0, zoom: 1 });
 }
 
-function onWindowKeyDown(e: KeyboardEvent) {
-  const tag = (document.activeElement?.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-  if (e.code === 'Space' && !e.repeat) spacePanning.value = true;
-}
-
-function onWindowKeyUp(e: KeyboardEvent) {
-  if (e.code === 'Space') spacePanning.value = false;
-}
-
 function onWindowBlur() {
-  spacePanning.value = false;
   if (panSession) {
     tryReleasePointer(panSession.captureEl, panSession.pointerId);
     panSession = null;
@@ -197,14 +186,58 @@ function onWindowResize() {
   viewportSize.value = { w: window.innerWidth || 1280, h: window.innerHeight || 800 };
 }
 
+function onStageKeyDown(e: KeyboardEvent) {
+  if (e.target !== backdropEl.value) return;
+  const step = e.shiftKey ? 160 : 48;
+  switch (e.key) {
+    case 'ArrowLeft':
+      e.preventDefault();
+      e.stopPropagation();
+      emit('update:viewportTransform', panViewportBy(props.viewportTransform, step, 0));
+      return;
+    case 'ArrowRight':
+      e.preventDefault();
+      e.stopPropagation();
+      emit('update:viewportTransform', panViewportBy(props.viewportTransform, -step, 0));
+      return;
+    case 'ArrowUp':
+      e.preventDefault();
+      e.stopPropagation();
+      emit('update:viewportTransform', panViewportBy(props.viewportTransform, 0, step));
+      return;
+    case 'ArrowDown':
+      e.preventDefault();
+      e.stopPropagation();
+      emit('update:viewportTransform', panViewportBy(props.viewportTransform, 0, -step));
+      return;
+    case '+':
+    case '=':
+      e.preventDefault();
+      e.stopPropagation();
+      zoomStep(1.15);
+      return;
+    case '-':
+    case '_':
+      e.preventDefault();
+      e.stopPropagation();
+      zoomStep(1 / 1.15);
+      return;
+    case '0':
+      e.preventDefault();
+      e.stopPropagation();
+      resetViewport();
+      return;
+  }
+}
+
 onMounted(() => {
   window.addEventListener('pointermove', onStagePointerMove);
   window.addEventListener('pointerup', onStagePointerUp);
   window.addEventListener('pointercancel', onStagePointerUp);
-  window.addEventListener('keydown', onWindowKeyDown);
-  window.addEventListener('keyup', onWindowKeyUp);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('resize', onWindowResize);
+  window.visualViewport?.addEventListener('resize', onWindowResize);
+  window.screen?.orientation?.addEventListener?.('change', onWindowResize);
 });
 
 onBeforeUnmount(() => {
@@ -212,10 +245,10 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onStagePointerMove);
   window.removeEventListener('pointerup', onStagePointerUp);
   window.removeEventListener('pointercancel', onStagePointerUp);
-  window.removeEventListener('keydown', onWindowKeyDown);
-  window.removeEventListener('keyup', onWindowKeyUp);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('resize', onWindowResize);
+  window.visualViewport?.removeEventListener('resize', onWindowResize);
+  window.screen?.orientation?.removeEventListener?.('change', onWindowResize);
 });
 </script>
 
@@ -224,9 +257,12 @@ onBeforeUnmount(() => {
   <div
     ref="backdropEl"
     class="ac-canvas-backdrop"
-    :class="{ panning: spacePanning || isPanning }"
+    :class="{ panning: props.spacePanning || isPanning }"
     :style="checkerboardStyle"
+    tabindex="0"
+    :aria-label="messages.stage.stageAria"
     @pointerdown="onStagePointerDown"
+    @keydown="onStageKeyDown"
   >
     <!-- Exact 21x21 symmetric world origin (0, 0) crosshair (10px + 1px + 10px equal arms) -->
     <svg
@@ -246,6 +282,7 @@ onBeforeUnmount(() => {
   <!-- Bottom-left Viewport Zoom / Reset HUD pill -->
   <div class="ac-viewport-hud" @pointerdown.stop>
     <button
+      type="button"
       class="ac-icon-btn xs"
       :title="messages.stage.zoomOutTitle"
       :aria-label="messages.stage.zoomOutTitle"
@@ -255,6 +292,7 @@ onBeforeUnmount(() => {
     </button>
     <span class="ac-hud-zoom">{{ zoomPercent }}%</span>
     <button
+      type="button"
       class="ac-icon-btn xs"
       :title="messages.stage.zoomInTitle"
       :aria-label="messages.stage.zoomInTitle"
@@ -295,6 +333,11 @@ onBeforeUnmount(() => {
 
 .ac-canvas-backdrop.panning {
   cursor: grabbing;
+}
+
+.ac-canvas-backdrop:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -3px;
 }
 
 .ac-world-origin {

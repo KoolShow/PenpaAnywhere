@@ -1,28 +1,18 @@
 import { detectPlatform } from './platform';
+import { invokeTauri } from './sharedHost';
 
 let activeDragCount = 0;
 
 function syncNativeDragActive(active: boolean) {
   if (detectPlatform() !== 'tauri') return;
-  try {
-    const op = window.opener as Window | null;
-    if (op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__) {
-      void op.__PENPA_SHARED_HOST__.invokeCommand('set_drag_active', { active }).catch(() => {});
-      return;
-    }
-  } catch {
-    // ignore cross-origin
-  }
-  void import('@tauri-apps/api/core')
-    .then(({ invoke }) => invoke('set_drag_active', { active }))
-    .catch(() => {});
+  void invokeTauri('set_drag_active', { active }).catch(() => {});
 }
 
 /**
  * Tracks active pointer drags across the entire app:
  * 1. Toggles `body.ac-dragging` so embedded iframes (Penpa+) get `pointer-events: none`
  *    and can NEVER steal pointermove/pointerup events during fast drags.
- * 2. Notifies Tauri native overlay poller so Windows never flips WS_EX_TRANSPARENT mid-drag.
+ * 2. Notifies Tauri native overlay poller so Windows/macOS never flips click-through mid-drag.
  */
 export function beginGlobalDrag() {
   activeDragCount += 1;

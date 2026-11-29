@@ -6,6 +6,7 @@ import {
   type AndroidThemeBundle,
 } from './platform';
 import { loadPersistedState, patchPersistedState, type ThemeMode } from './storage';
+import { getOpenerSharedHost } from './sharedHost';
 
 export type ResolvedColorScheme = 'dark' | 'light';
 
@@ -596,19 +597,7 @@ export function initDynamicThemeBridge(): void {
 
   // 2. Windows / macOS (Tauri 2): zero-polling OS dark mode + accent color sync
   if (platform === 'tauri') {
-    // Linked child windows (`overlay-*` / `dock-*`) inherit live MD3 tokens directly from `main`
-    // via SharedMultiMonitorHost — never register duplicate Tauri IPC/event listeners in children
-    // (critical on macOS WKWebView where child webviews share `main`'s WKUserContentController).
-    const openerHost = (() => {
-      try {
-        const op = window.opener as Window | null;
-        return op && op !== window && !op.closed && op.__PENPA_SHARED_HOST__
-          ? op.__PENPA_SHARED_HOST__
-          : null;
-      } catch {
-        return null;
-      }
-    })();
+    const openerHost = getOpenerSharedHost();
     if (openerHost) {
       const applyHostTokens = (tokens: Record<string, string>) => {
         const rootStyle = document.documentElement.style;
@@ -617,7 +606,8 @@ export function initDynamicThemeBridge(): void {
         }
       };
       applyHostTokens(openerHost.getMd3Tokens());
-      openerHost.subscribeThemeTokens(applyHostTokens);
+      const unsub = openerHost.subscribeThemeTokens(applyHostTokens);
+      window.addEventListener('pagehide', unsub, { once: true });
       return;
     }
 

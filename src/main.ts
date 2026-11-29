@@ -4,7 +4,7 @@ import './styles/app.css';
 import { initDynamicThemeBridge } from './core/theme';
 import { initSafeAreaBridge } from './core/safeArea';
 import { detectPlatform } from './core/platform';
-import { parseCurrentWindowRole } from './core/multiMonitor';
+import { parseCurrentWindowRole } from './core/windowRole';
 import App from './App.vue';
 
 const isTauriDesktop = detectPlatform() === 'tauri';

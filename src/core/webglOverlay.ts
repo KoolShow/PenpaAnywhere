@@ -8,7 +8,18 @@ export type BlendRenderMode =
   | 'alpha-minrgb'
   | 'alpha-minrgb-inv';
 
-const VERT_SRC = `#version 300 es
+export function resolveEffectiveBlendMode(
+  mode: BlendRenderMode | undefined,
+  overlayActive: boolean,
+): BlendRenderMode {
+  const safeMode: BlendRenderMode = mode ?? 'alpha-minrgb';
+  if (!overlayActive) return safeMode;
+  if (safeMode === 'multiply') return 'alpha-minrgb';
+  if (safeMode === 'multiply-inv') return 'alpha-minrgb-inv';
+  return safeMode;
+}
+
+export const VERT_SRC = `#version 300 es
 precision highp float;
 const vec2 POS[3] = vec2[3](
   vec2(-1.0, -1.0),
@@ -20,7 +31,7 @@ void main() {
 }
 `;
 
-const FRAG_SRC = `#version 300 es
+export const FRAG_SRC = `#version 300 es
 precision highp float;
 
 uniform sampler2D u_tex;
@@ -141,7 +152,7 @@ void main() {
 }
 `;
 
-const MODE_TO_INT: Record<BlendRenderMode, number> = {
+export const MODE_TO_INT: Record<BlendRenderMode, number> = {
   multiply: 0,
   'multiply-inv': 1,
   'alpha-luma': 2,
@@ -268,19 +279,6 @@ export class WebGLPerspectiveRenderer {
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sourceCanvas);
-    this.lastUploadedVersion = version;
-    this.hasTexture = true;
-    return true;
-  }
-
-  uploadRawRgbaIfNeeded(rgba: Uint8Array, width: number, height: number, version: number): boolean {
-    if (width <= 0 || height <= 0 || rgba.byteLength < width * height * 4) return false;
-    if (this.hasTexture && version === this.lastUploadedVersion) return false;
-
-    const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
     this.lastUploadedVersion = version;
     this.hasTexture = true;
     return true;

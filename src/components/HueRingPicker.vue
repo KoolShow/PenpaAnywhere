@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { hslToHex } from '../core/theme';
+import { messages } from '../core/i18n';
 
 const props = defineProps<{
   modelValue: number;
@@ -69,6 +70,24 @@ function onPointerUp(e: PointerEvent) {
     // ignore
   }
 }
+
+function onKeyDown(e: KeyboardEvent) {
+  if (props.disabled) return;
+  const step = e.shiftKey ? 1 : 5;
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+    e.preventDefault();
+    emit('update:modelValue', (normalizedHue.value + 360 - step) % 360);
+  } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    emit('update:modelValue', (normalizedHue.value + step) % 360);
+  } else if (e.key === 'Home') {
+    e.preventDefault();
+    emit('update:modelValue', 0);
+  } else if (e.key === 'End') {
+    e.preventDefault();
+    emit('update:modelValue', 355);
+  }
+}
 </script>
 
 <template>
@@ -77,8 +96,9 @@ function onPointerUp(e: PointerEvent) {
       ref="ringEl"
       class="ac-hue-ring"
       role="slider"
-      tabindex="0"
-      aria-label="Hue"
+      :tabindex="disabled ? -1 : 0"
+      :aria-label="messages.settings.hueLabel"
+      :aria-disabled="disabled ? 'true' : undefined"
       :aria-valuemin="0"
       :aria-valuemax="359"
       :aria-valuenow="normalizedHue"
@@ -86,8 +106,7 @@ function onPointerUp(e: PointerEvent) {
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
       @pointercancel="onPointerUp"
-      @keydown.left.prevent="emit('update:modelValue', (normalizedHue + 355) % 360)"
-      @keydown.right.prevent="emit('update:modelValue', (normalizedHue + 5) % 360)"
+      @keydown="onKeyDown"
     >
       <div class="ac-hue-hole">
         <span class="ac-hue-swatch" :style="{ background: 'var(--md-sys-color-primary)' }" />

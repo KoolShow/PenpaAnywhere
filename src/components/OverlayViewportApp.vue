@@ -1,1034 +1,684 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import ControlBar from './ControlBar.vue';
 import PerspectiveOverlay from './PerspectiveOverlay.vue';
 import MediaElementView from './MediaElementView.vue';
 import TransformGizmo from './TransformGizmo.vue';
-import ControlBar from './ControlBar.vue';
 import SettingsDialog from './SettingsDialog.vue';
+import GlobalScaleWindow from './GlobalScaleWindow.vue';
+import HotkeyWindow from './HotkeyWindow.vue';
+import UnavailableDialog from './UnavailableDialog.vue';
+import { loadCanvasImageBlob } from '../core/canvasMediaDb';
+import type { PenpaIframeBridge } from '../core/penpaBridge';
+import { rectToQuad, type Point2D } from '../core/homography';
 import {
-  customHue,
-  dynamicColorEnabled,
-  setCustomHue,
-  setDynamicColorEnabled,
-  setThemeMode,
-  themeMode,
-} from '../core/theme';
-import { currentLocale, messages, setLocale } from '../core/i18n';
-import {
-  computeCombinedWorldQuad,
-  getDescendantLeafIds,
-  getParentGroup,
-  isElementPassThrough,
-  isItemCropped,
-  resolveTopLevelTargetId,
+  type ElementGroup,
   type GridElement,
   type GroupSelectionTarget,
   type ImageElement,
-  type ScreenElement,
   type SelectableTarget,
   type WorldElement,
 } from '../core/canvasItems';
-import { isPointInQuad, rectToQuad, type Point2D } from '../core/homography';
-import { loadCanvasImageBlob } from '../core/canvasMediaDb';
 import {
-  focusOsWindow,
-  getAllGridFrameMetas,
-  getExpectedWindowLabel,
-  getGridFrameRgba,
-  getOpenerSharedHost,
-  getOsMonitors,
-  getSharedMultiMonitorHost,
-  invokeTauri,
-  notifyOsViewportReady,
-  parseCurrentWindowRole,
-  relayWorldCommand,
-  type GridFrameMeta,
-} from '../core/multiMonitor';
-import type { PenpaIframeBridge } from '../core/penpaBridge';
-import {
-  IDENTITY_VIEWPORT_TRANSFORM,
-  findOwnerMonitorForPhysicalQuad,
+  monitorCssToDesktop,
   monitorToViewportTransform,
-  quadIntersectsMonitor,
-  worldQuadToViewport,
   type MonitorDescriptor,
+  type WorkspaceMode,
   type WorldViewportTransform,
 } from '../core/world';
+import { getIsDebugBuild, toggleOsDevtools } from '../core/platform';
+import { matchesHotkey } from '../core/hotkey';
+import { setLocale } from '../core/i18n';
+import { getExpectedWindowLabel, parseCurrentWindowRole } from '../core/windowRole';
+import { getOpenerSharedHost } from '../core/sharedHost';
+import { notifyViewportReady } from '../core/multiMonitor';
+import { useViewportProjection } from '../composables/useViewportProjection';
+import { useOverlaySync } from '../composables/useOverlaySync';
 import type {
-  PenpaPointerOpts,
-  PenpaPointerType,
-  RemoteGridFrame,
-  SerializedImageElement,
   WorldCommand,
   WorldGeometryDelta,
   WorldStateSnapshot,
 } from '../core/worldSync';
-import { getInitialIsDebugBuild, getIsDebugBuild } from '../core/platform';
 
-const roleInfo = parseCurrentWindowRole();
-const targetMonitorId = ref<string>(roleInfo.monitorId ?? '');
+const roleDesc = parseCurrentWindowRole();
+const monitorId = roleDesc.monitorId ?? '';
 const myWindowLabel = getExpectedWindowLabel();
-const monitors = ref<MonitorDescriptor[]>([]);
-const snapshot = ref<WorldStateSnapshot | null>(null);
-const localHoveredTargetId = ref<string | null>(null);
+const openerHost = getOpenerSharedHost();
 
-const imageSrcMap = ref<Map<string, string>>(new Map());
-const loadingImageIds = new Set<string>();
-const sharedBridges = ref<Map<string, PenpaIframeBridge>>(new Map());
-const sharedScreenStreams = ref<Map<string, MediaStream>>(new Map());
-const remoteFrames = ref<Map<string, RemoteGridFrame>>(new Map());
+const snapshot = ref<WorldStateSnapshot | null>(openerHost?.getWorldState() ?? null);
+const isDebugBuild = ref(false);
+const layersVisible = ref(false);
+const localImageUrls = ref<Map<string, string>>(new Map());
+const dockBridges = ref<Map<string, PenpaIframeBridge>>(new Map());
 const gridOuterQuads = ref<Map<string, [Point2D, Point2D, Point2D, Point2D]>>(new Map());
+
 const barRect = ref({ x: 0, y: 0, w: 0, h: 0 });
 const toolbarRect = ref({ x: 0, y: 0, w: 0, h: 0 });
 const hoverToolbarRect = ref({ x: 0, y: 0, w: 0, h: 0 });
+const hotkeyWindowRect = ref({ x: 0, y: 0, w: 0, h: 0 });
+const scaleWindowRect = ref({ x: 0, y: 0, w: 0, h: 0 });
+const emptyDockRects = ref<Map<string, { x: number; y: number; w: number; h: number }>>(new Map());
+const localCropDraft = ref(null);
+
+function dispatch(cmd: WorldCommand) {
+  openerHost?.dispatchWorldCommand(cmd);
+}
 
 const myMonitor = computed<MonitorDescriptor | null>(() => {
-  const list = monitors.value.length > 0 ? monitors.value : (snapshot.value?.monitors ?? []);
-  if (!targetMonitorId.value) return list[0] ?? null;
-  return list.find((m) => m.id === targetMonitorId.value) ?? null;
+  const list = snapshot.value?.monitors ?? [];
+  return list.find((m) => m.id === monitorId) ?? null;
 });
 
-const viewportTransform = computed<WorldViewportTransform>(() =>
-  myMonitor.value ? monitorToViewportTransform(myMonitor.value) : IDENTITY_VIEWPORT_TRANSFORM,
-);
+const monitorsRef = computed<MonitorDescriptor[]>(() => snapshot.value?.monitors ?? []);
+const backdropMode = computed<WorkspaceMode>(() => snapshot.value?.workspaceMode ?? 'overlay');
+const isDesktopCoordSpace = computed(() => snapshot.value?.coordMode === 'desktop');
+
+const viewportTransform = computed<WorldViewportTransform>(() => {
+  if (myMonitor.value) {
+    return monitorToViewportTransform(myMonitor.value);
+  }
+  return { offsetX: 0, offsetY: 0, zoom: 1 };
+});
 
 const worldElements = computed<WorldElement[]>(() => {
-  const snap = snapshot.value;
-  if (!snap) return [];
-  const out: WorldElement[] = [];
-  for (const raw of snap.elements) {
-    if (raw.kind === 'grid') {
-      out.push(raw);
-    } else if (raw.kind === 'image') {
-      const src = imageSrcMap.value.get(raw.id) ?? '';
-      out.push({ ...raw, src } as ImageElement);
-    } else if (raw.kind === 'screen') {
-      out.push(raw as ScreenElement);
+  const raw = snapshot.value?.elements ?? [];
+  return raw.map((el) => {
+    if (el.kind === 'image') {
+      return {
+        ...el,
+        src: localImageUrls.value.get(el.id) ?? el.src,
+      } as ImageElement;
     }
-  }
-  return out;
-});
-
-const groups = computed(() => snapshot.value?.groups ?? []);
-const fullCanvasEnabled = computed(() => snapshot.value?.fullCanvasEnabled ?? false);
-const buttonDisplayMode = computed(() => snapshot.value?.buttonDisplayMode ?? 'icon-text');
-const toolbarHiddenSet = computed(() => new Set(snapshot.value?.toolbarHiddenTargetIds ?? []));
-const showControlBarOnThisViewport = computed<boolean>(() => {
-  const mon = myMonitor.value;
-  if (!mon || !snapshot.value) return false;
-  return snapshot.value.activeControlBarMonitorId === mon.id;
-});
-const isModalOnThisViewport = computed<boolean>(() => {
-  const mon = myMonitor.value;
-  if (!mon || !snapshot.value) return false;
-  return snapshot.value.modalMonitorId === mon.id;
-});
-const settingsOpenOnThisViewport = computed<boolean>(
-  () => !!snapshot.value?.settingsOpen && isModalOnThisViewport.value,
-);
-const unavailableDialogInfoOnThisViewport = computed<{ title: string; body: string } | null>(() => {
-  if (!isModalOnThisViewport.value) return null;
-  const key = snapshot.value?.unavailableReasonKey ?? null;
-  if (!key) return null;
-  const u = messages.value.unavailable;
-  switch (key) {
-    case 'multiplyOverlay':
-      return { title: u.multiplyOverlayTitle, body: u.multiplyOverlayBody };
-    case 'overlayWeb':
-      return { title: u.overlayWebTitle, body: u.overlayWebBody };
-    case 'screenUnsupported':
-      return { title: u.screenUnsupportedTitle, body: u.screenUnsupportedBody };
-    case 'clickThroughUnavailable':
-      return { title: u.clickThroughUnavailableTitle, body: u.clickThroughUnavailableBody };
-    case 'androidShotUnavailable':
-      return { title: u.androidShotUnavailableTitle, body: u.androidShotUnavailableBody };
-    case 'dynamicColorUnavailable':
-      return { title: u.dynamicColorUnavailableTitle, body: u.dynamicColorUnavailableBody };
-    case 'penpaCloneUnsupported':
-      return { title: u.penpaCloneUnsupportedTitle, body: u.penpaCloneUnsupportedBody };
-    case 'multiMonitorUnavailable':
-      return { title: u.multiMonitorUnavailableTitle, body: u.multiMonitorUnavailableBody };
-  }
-});
-const modalBlockingOnThisViewport = computed<boolean>(
-  () => settingsOpenOnThisViewport.value || !!unavailableDialogInfoOnThisViewport.value,
-);
-const localBarOverride = ref<{ xRatio: number; yRatio: number; compact: boolean } | null>(null);
-function getInitialBarOverride() {
-  return (
-    localBarOverride.value ??
-    getSharedMultiMonitorHost()?.getBarPosition(myMonitor.value?.id) ??
-    null
-  );
-}
-
-function handleSecondaryBarStateChange(st: { xRatio: number; yRatio: number; compact: boolean }) {
-  localBarOverride.value = { xRatio: st.xRatio, yRatio: st.yRatio, compact: !!st.compact };
-  const monId = myMonitor.value?.id;
-  const host = getSharedMultiMonitorHost();
-  if (host) {
-    host.setBarPosition(st, monId);
-  } else {
-    sendCmd({ type: 'bar-state-change', monitorId: monId, state: st });
-  }
-}
-
-let syncingThemeFromHost = false;
-function pullThemeLocaleFromHost() {
-  const host = getSharedMultiMonitorHost();
-  if (!host) return;
-  const st = host.getThemeAndLocale();
-  syncingThemeFromHost = true;
-  try {
-    if (st.themeMode !== themeMode.value) setThemeMode(st.themeMode);
-    if (st.dynamicColorEnabled !== dynamicColorEnabled.value) {
-      setDynamicColorEnabled(st.dynamicColorEnabled);
-    }
-    if (st.customHue !== customHue.value) setCustomHue(st.customHue);
-    if (st.locale !== currentLocale.value) setLocale(st.locale);
-  } finally {
-    syncingThemeFromHost = false;
-  }
-}
-
-function pushThemeLocaleToHost() {
-  if (syncingThemeFromHost) return;
-  getSharedMultiMonitorHost()?.syncThemeAndLocaleFromChild({
-    themeMode: themeMode.value,
-    dynamicColorEnabled: dynamicColorEnabled.value,
-    customHue: customHue.value,
-    locale: currentLocale.value,
+    return el as GridElement;
   });
-}
-
-watch([themeMode, dynamicColorEnabled, customHue, currentLocale], () => {
-  if (settingsOpenOnThisViewport.value) {
-    pushThemeLocaleToHost();
-  }
 });
 
-watch(modalBlockingOnThisViewport, (open) => {
-  if (open) {
-    localHoveredTargetId.value = null;
-    pullThemeLocaleFromHost();
-    void focusOsWindow(myWindowLabel);
-  }
-});
-
-watch(
-  () => snapshot.value?.globalScale,
-  (s) => {
-    const clamped = Math.max(0.7, Math.min(1.5, Number.isFinite(s) ? (s as number) : 1));
-    document.documentElement.style.setProperty('--ac-ui-scale', String(clamped));
-  },
-  { immediate: true },
+const gridElements = computed<GridElement[]>(() =>
+  worldElements.value.filter((el): el is GridElement => el.kind === 'grid'),
 );
 
-async function ensureImageBlobsLoaded(images: SerializedImageElement[]) {
-  const validIds = new Set(images.map((i) => i.id));
-  for (const [id, src] of imageSrcMap.value.entries()) {
-    if (!validIds.has(id)) {
-      if (src.startsWith('blob:')) URL.revokeObjectURL(src);
-      const next = new Map(imageSrcMap.value);
-      next.delete(id);
-      imageSrcMap.value = next;
-    }
-  }
-  for (const img of images) {
-    if (imageSrcMap.value.has(img.id) || loadingImageIds.has(img.id)) continue;
-    loadingImageIds.add(img.id);
-    try {
-      const blob = await loadCanvasImageBlob(img.id);
-      if (blob) {
-        const url = URL.createObjectURL(blob);
-        const next = new Map(imageSrcMap.value);
-        next.set(img.id, url);
-        imageSrcMap.value = next;
-      }
-    } finally {
-      loadingImageIds.delete(img.id);
-    }
-  }
-}
-
-const fetchInFlightIds = new Set<string>();
-const pendingFetchMetaById = new Map<string, GridFrameMeta>();
-
-async function fetchRemoteFrame(meta: GridFrameMeta) {
-  // Zero-copy same-renderer bridge already supplies live GPU canvas directly
-  if (sharedBridges.value.has(meta.gridId)) return;
-  // Skip pulling frames for grids not intersecting this monitor
-  if (!visibleIntersectingElements.value.some((e) => e.id === meta.gridId)) return;
-  const existing = remoteFrames.value.get(meta.gridId);
-  if (existing && existing.seq >= meta.seq) return;
-  if (fetchInFlightIds.has(meta.gridId)) {
-    pendingFetchMetaById.set(meta.gridId, meta);
-    return;
-  }
-  fetchInFlightIds.add(meta.gridId);
-  try {
-    const rgba = await getGridFrameRgba(meta.gridId);
-    if (!rgba || rgba.byteLength < meta.width * meta.height * 4) return;
-    const next = new Map(remoteFrames.value);
-    next.set(meta.gridId, {
-      rgba,
-      width: meta.width,
-      height: meta.height,
-      seq: meta.seq,
-    });
-    remoteFrames.value = next;
-  } finally {
-    fetchInFlightIds.delete(meta.gridId);
-    const nextMeta = pendingFetchMetaById.get(meta.gridId);
-    if (nextMeta) {
-      pendingFetchMetaById.delete(meta.gridId);
-      void fetchRemoteFrame(nextMeta);
-    }
-  }
-}
-
-const visibleIntersectingElements = computed<WorldElement[]>(() => {
-  const mon = myMonitor.value;
-  if (!mon) return [];
-  const margin = Math.round(160 * (mon.scale || 1));
-  const dragging = new Set(snapshot.value?.activeDraggingElementIds ?? []);
-  return worldElements.value.filter(
-    (el) => el.visible && (dragging.has(el.id) || quadIntersectsMonitor(el.corners, mon, margin)),
-  );
-});
-
-function buildGroupTarget(g: (typeof groups.value)[number]): GroupSelectionTarget | null {
-  const byId = new Map(worldElements.value.map((e) => [e.id, e]));
-  const leafIds = getDescendantLeafIds(g.id, groups.value, new Set(byId.keys()));
-  const members: WorldElement[] = [];
-  for (const lid of leafIds) {
-    const el = byId.get(lid);
-    if (el) members.push(el);
-  }
-  if (members.length < 2) return null;
+function makeGroupTarget(g: ElementGroup, members: WorldElement[]): GroupSelectionTarget {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
   let maxZ = -Infinity;
   let minZ = Infinity;
-  let hasGrid = false;
   let gridCount = 0;
   let dockVisible = false;
   for (const m of members) {
+    for (const p of m.corners) {
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
     if (m.zIndex > maxZ) maxZ = m.zIndex;
     if (m.zIndex < minZ) minZ = m.zIndex;
     if (m.kind === 'grid') {
-      hasGrid = true;
-      gridCount++;
+      gridCount += 1;
       if (m.dockVisible) dockVisible = true;
     }
   }
+  const rect = Number.isFinite(minX)
+    ? { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) }
+    : { x: 0, y: 0, w: 1, h: 1 };
   return {
     id: g.id,
     kind: 'group',
     label: g.label,
     memberIds: [...g.memberIds],
     members,
-    corners: computeCombinedWorldQuad(members),
-    zIndex: maxZ,
-    minZIndex: minZ,
+    corners: rectToQuad(rect),
+    zIndex: Number.isFinite(maxZ) ? maxZ : 1,
+    minZIndex: Number.isFinite(minZ) ? minZ : 1,
     visible: g.visible,
     locked: g.locked,
     passThrough: g.passThrough,
-    hasGrid,
+    hasGrid: gridCount > 0,
     gridCount,
     dockVisible,
   };
 }
 
-const activeLayerTargets = computed<SelectableTarget[]>(() => {
-  const childIds = new Set<string>();
-  for (const g of groups.value) {
-    for (const mid of g.memberIds) childIds.add(mid);
+const groupedElementIdSet = computed<Set<string>>(() => {
+  const set = new Set<string>();
+  for (const g of snapshot.value?.groups ?? []) {
+    for (const mid of g.memberIds) set.add(mid);
   }
-  const targets: SelectableTarget[] = [];
-  for (const g of groups.value) {
-    if (childIds.has(g.id)) continue;
-    const gt = buildGroupTarget(g);
-    if (gt) targets.push(gt);
+  return set;
+});
+
+const activeLayerTargets = computed<SelectableTarget[]>(() => {
+  const groups = snapshot.value?.groups ?? [];
+  const groupedIds = new Set<string>();
+  const out: SelectableTarget[] = [];
+  for (const g of groups) {
+    const members = worldElements.value.filter((el) => g.memberIds.includes(el.id));
+    if (members.length === 0) continue;
+    for (const m of members) groupedIds.add(m.id);
+    out.push(makeGroupTarget(g as ElementGroup, members));
   }
   for (const el of worldElements.value) {
-    if (!childIds.has(el.id)) targets.push(el);
+    if (!groupedIds.has(el.id)) out.push(el);
   }
-  return targets.sort((a, b) => a.zIndex - b.zIndex);
+  return out.sort((a, b) => a.zIndex - b.zIndex);
 });
 
-const globalSelectedTargets = computed<SelectableTarget[]>(() => {
-  const snap = snapshot.value;
-  if (!snap) return [];
-  const map = new Map(activeLayerTargets.value.map((t) => [t.id, t]));
-  const list: SelectableTarget[] = [];
-  for (const id of snap.selectedTargetIds) {
-    const t = map.get(id);
-    if (t && t.visible) list.push(t);
-  }
-  return list;
-});
+const selectedIdSet = computed(() => new Set(snapshot.value?.selectedTargetIds ?? []));
 
-const selectedTargets = computed<SelectableTarget[]>(() => {
-  const mon = myMonitor.value;
-  if (!mon) return [];
-  const margin = Math.round(180 * (mon.scale || 1));
-  return globalSelectedTargets.value.filter((t) => quadIntersectsMonitor(t.corners, mon, margin));
-});
+const selectedTargets = computed<SelectableTarget[]>(() =>
+  activeLayerTargets.value.filter((t) => selectedIdSet.value.has(t.id)),
+);
 
-// Show the floating selection toolbar ONLY on the single monitor owning the selection's center!
-const showSelectionToolbarOnThisViewport = computed<boolean>(() => {
-  const mon = myMonitor.value;
-  const list = monitors.value.length > 0 ? monitors.value : (snapshot.value?.monitors ?? []);
-  if (!mon || list.length < 2) return true;
-  if (globalSelectedTargets.value.length === 0) return false;
-  let combinedQuad: [Point2D, Point2D, Point2D, Point2D];
-  if (globalSelectedTargets.value.length === 1) {
-    combinedQuad = globalSelectedTargets.value[0].corners;
-  } else {
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const t of globalSelectedTargets.value) {
-      for (const p of t.corners) {
-        if (p.x < minX) minX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y > maxY) maxY = p.y;
-      }
-    }
-    combinedQuad = rectToQuad({ x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) });
-  }
-  const owner = findOwnerMonitorForPhysicalQuad(combinedQuad, list);
-  return owner?.id === mon.id;
+const hiddenAttachedTargetIds = computed<Set<string>>(
+  () => new Set(snapshot.value?.hiddenAttachedTargetIds ?? []),
+);
+
+const projection = useViewportProjection({
+  elements: worldElements,
+  activeLayerTargets,
+  selectedTargets,
+  hiddenAttachedTargetIds,
+  isDesktopCoordSpace,
+  monitor: myMonitor,
+  monitors: monitorsRef,
+  viewportTransform,
 });
 
 const singleSelectedTarget = computed<SelectableTarget | null>(() =>
-  selectedTargets.value.length === 1 ? selectedTargets.value[0] : null,
+  projection.selectedTargetsOnMonitor.value.length === 1
+    ? projection.selectedTargetsOnMonitor.value[0]
+    : null,
 );
 
 const hoveredTarget = computed<SelectableTarget | null>(() => {
-  if (!localHoveredTargetId.value) return null;
-  const t = activeLayerTargets.value.find((x) => x.id === localHoveredTargetId.value) ?? null;
-  if (!t) return null;
-  if (t.visible ? !t.locked : !toolbarHiddenSet.value.has(t.id)) return null;
-  return t;
+  const hid = snapshot.value?.hoveredLockedId;
+  if (!hid) return null;
+  const target = activeLayerTargets.value.find((t) => t.id === hid) ?? null;
+  if (!target || projection.isTargetTemporarilyHidden(target.id)) return null;
+  return target;
 });
 
-const linkedHighlightGridQuad = computed<[Point2D, Point2D, Point2D, Point2D] | null>(() => {
-  const snap = snapshot.value;
-  const mon = myMonitor.value;
-  if (!snap || !mon || !snap.focusedDockId) return null;
-  const visGrids = worldElements.value.filter((e): e is GridElement => e.kind === 'grid' && e.visible);
-  if (visGrids.length < 2) return null;
-  const grid = visGrids.find((g) => g.id === snap.focusedDockId);
-  if (!grid || !quadIntersectsMonitor(grid.corners, mon, 64)) return null;
-  return grid.corners;
+const showControlBarHere = computed<boolean>(
+  () => Boolean(myMonitor.value && snapshot.value?.activeControlBarMonitorId === myMonitor.value.id),
+);
+
+const isModalHere = computed<boolean>(
+  () => Boolean(myMonitor.value && snapshot.value?.modalMonitorId === myMonitor.value.id),
+);
+
+const isAnyModalOpenHere = computed<boolean>(
+  () =>
+    isModalHere.value &&
+    Boolean(snapshot.value?.settingsOpen || snapshot.value?.unavailableReasonKey),
+);
+
+const fullCanvasEnabled = computed<boolean>(
+  () =>
+    snapshot.value?.workspaceMode === 'canvas' || Boolean(snapshot.value?.overlayFullCanvas),
+);
+
+const overlaySync = useOverlaySync({
+  platform: 'tauri',
+  targetLabel: myWindowLabel,
+  backdropMode,
+  isAnyModalOpen: isAnyModalOpenHere,
+  gridElements,
+  sortedVisibleElements: projection.sortedVisibleElementsOnMonitor,
+  singleSelectedTarget,
+  hoveredToolbarTarget: hoveredTarget,
+  cropDraft: localCropDraft,
+  effectiveViewportTransform: viewportTransform,
+  gridOuterQuads,
+  dockRects: emptyDockRects,
+  barRect,
+  toolbarRect,
+  hoverToolbarRect,
+  hotkeyWindowRect,
+  scaleWindowRect,
+  isDockEffectivelyVisible: () => false,
 });
 
-function isElementVisuallySelected(elId: string): boolean {
-  const snap = snapshot.value;
-  if (!snap) return false;
-  const tid = fullCanvasEnabled.value ? resolveTopLevelTargetId(elId, groups.value) : elId;
-  return snap.selectedTargetIds.includes(tid);
-}
+watch(
+  () => snapshot.value?.globalScale ?? 1,
+  (scale) => {
+    document.documentElement.style.setProperty('--ac-ui-scale', String(scale));
+  },
+  { immediate: true },
+);
 
-function sendCmd(cmd: WorldCommand) {
-  void relayWorldCommand(cmd);
-}
+watch(
+  () => snapshot.value?.locale,
+  (loc) => {
+    if (loc) setLocale(loc);
+  },
+  { immediate: true },
+);
 
-function setGridOuterQuad(gridId: string, q: [Point2D, Point2D, Point2D, Point2D]) {
-  const next = new Map(gridOuterQuads.value);
-  next.set(gridId, q);
-  gridOuterQuads.value = next;
-}
-
-function handleRemotePointer(
-  gridId: string,
-  eventType: PenpaPointerType,
-  u: number,
-  v: number,
-  opts?: PenpaPointerOpts,
-) {
-  sendCmd({ type: 'penpa-pointer', gridId, eventType, u, v, opts });
-}
-
-function pointInPaddedRect(
-  x: number,
-  y: number,
-  r: { x: number; y: number; w: number; h: number },
-  pad: number,
-): boolean {
-  return (
-    r.w > 0 &&
-    r.h > 0 &&
-    x >= r.x - pad &&
-    x <= r.x + r.w + pad &&
-    y >= r.y - pad &&
-    y <= r.y + r.h + pad
-  );
-}
-
-function evaluateHoverAt(x: number, y: number) {
-  const vw = window.innerWidth || 1;
-  const vh = window.innerHeight || 1;
-  if (x < -40 || y < -40 || x > vw + 40 || y > vh + 40) {
-    localHoveredTargetId.value = null;
-    return;
-  }
-  const cur = hoveredTarget.value;
-  if (cur) {
-    const usePrimaryTb = singleSelectedTarget.value?.id === cur.id;
-    const tbRect = usePrimaryTb ? toolbarRect.value : hoverToolbarRect.value;
-    if (pointInPaddedRect(x, y, tbRect, 6)) return;
-  }
-
-  const topEl = document.elementFromPoint(x, y);
-  if (topEl?.closest('.ac-control-bar, .ac-dock')) {
-    localHoveredTargetId.value = null;
-    return;
-  }
-
-  const mon = myMonitor.value;
-  if (!mon) {
-    localHoveredTargetId.value = null;
-    return;
-  }
-  const margin = Math.round(160 * (mon.scale || 1));
-  const candidates = worldElements.value
-    .filter((el) => {
-      if (!quadIntersectsMonitor(el.corners, mon, margin)) return false;
-      if (el.visible) return true;
-      const tid = fullCanvasEnabled.value ? resolveTopLevelTargetId(el.id, groups.value) : el.id;
-      return toolbarHiddenSet.value.has(tid);
-    })
-    .sort((a, b) => b.zIndex - a.zIndex);
-
-  let hit: WorldElement | null = null;
-  for (const el of candidates) {
-    const vpQuad =
-      el.visible && el.kind === 'grid' && el.locked && !isItemCropped(el.crop)
-        ? (gridOuterQuads.value.get(el.id) ?? worldQuadToViewport(el.corners, viewportTransform.value))
-        : worldQuadToViewport(el.corners, viewportTransform.value);
-    if (!isPointInQuad({ x, y }, vpQuad)) continue;
-    if (!el.visible || isElementPassThrough(el)) {
-      hit = el;
-      break;
+// Hydrate IndexedDB blobs for any image elements so MediaElementView renders cleanly on secondary monitors.
+watch(
+  () =>
+    (snapshot.value?.elements ?? [])
+      .filter((e) => e.kind === 'image')
+      .map((e) => e.id)
+      .join(','),
+  async () => {
+    const imgs = (snapshot.value?.elements ?? []).filter((e) => e.kind === 'image');
+    const keepIds = new Set(imgs.map((e) => e.id));
+    const next = new Map(localImageUrls.value);
+    let mutated = false;
+    for (const [id, url] of Array.from(next.entries())) {
+      if (!keepIds.has(id)) {
+        URL.revokeObjectURL(url);
+        next.delete(id);
+        mutated = true;
+      }
     }
-    if (el.locked) hit = el;
-    break;
-  }
-  localHoveredTargetId.value = hit
-    ? fullCanvasEnabled.value
-      ? resolveTopLevelTargetId(hit.id, groups.value)
-      : hit.id
-    : null;
-}
-
-async function syncHitRegions() {
-  const extraUiRects: Array<{ x: number; y: number; w: number; h: number }> = [];
-  if (selectedTargets.value.length > 0 && toolbarRect.value.w > 0 && toolbarRect.value.h > 0) {
-    extraUiRects.push(toolbarRect.value);
-  }
-  if (hoveredTarget.value && hoverToolbarRect.value.w > 0 && hoverToolbarRect.value.h > 0) {
-    extraUiRects.push(hoverToolbarRect.value);
-  }
-
-  const interactiveQuads: Array<[Point2D, Point2D, Point2D, Point2D]> = [];
-  for (const el of visibleIntersectingElements.value) {
-    if (isElementPassThrough(el)) continue;
-    if (el.kind === 'grid') {
-      interactiveQuads.push(
-        gridOuterQuads.value.get(el.id) ?? worldQuadToViewport(el.corners, viewportTransform.value),
-      );
-    } else {
-      interactiveQuads.push(worldQuadToViewport(el.corners, viewportTransform.value));
+    for (const img of imgs) {
+      if (next.has(img.id)) continue;
+      try {
+        const blob = await loadCanvasImageBlob(img.id);
+        if (blob) {
+          next.set(img.id, URL.createObjectURL(blob));
+          mutated = true;
+        }
+      } catch {
+        // IndexedDB temporarily unavailable
+      }
     }
-  }
-
-  let gizmoQuad: [Point2D, Point2D, Point2D, Point2D] | null = null;
-  const cd = snapshot.value?.cropDraft ?? null;
-  if (cd) {
-    gizmoQuad = worldQuadToViewport(rectToQuad(cd.croppedRect), viewportTransform.value);
-  } else if (
-    singleSelectedTarget.value &&
-    singleSelectedTarget.value.visible &&
-    !singleSelectedTarget.value.locked
-  ) {
-    gizmoQuad = worldQuadToViewport(singleSelectedTarget.value.corners, viewportTransform.value);
-  }
-
-  try {
-    await invokeTauri('update_hit_regions', {
-      targetLabel: myWindowLabel,
-      enabled: !modalBlockingOnThisViewport.value,
-      forceClickThrough: false,
-      barRect: showControlBarOnThisViewport.value ? barRect.value : { x: 0, y: 0, w: 0, h: 0 },
-      dockRect: { x: 0, y: 0, w: 0, h: 0 },
-      uiRects: extraUiRects,
-      quads: interactiveQuads,
-      gizmoQuad,
-    });
-  } catch {
-    // ignore
-  }
-}
+    if (mutated) localImageUrls.value = next;
+  },
+  { immediate: true },
+);
 
 watch(
   [
-    visibleIntersectingElements,
-    selectedTargets,
-    hoveredTarget,
-    showControlBarOnThisViewport,
-    modalBlockingOnThisViewport,
+    snapshot,
     barRect,
     toolbarRect,
     hoverToolbarRect,
-    gridOuterQuads,
-    () => snapshot.value?.cropDraft,
+    hotkeyWindowRect,
+    scaleWindowRect,
+    isAnyModalOpenHere,
   ],
   () => {
-    void syncHitRegions();
+    overlaySync.scheduleSyncOverlayHitRegions();
   },
-  { deep: true },
+  { deep: false },
 );
 
-let isDebugBuild = getInitialIsDebugBuild();
-function onWindowContextMenu(e: MouseEvent) {
-  if (!isDebugBuild) e.preventDefault();
+function applyGeometryDelta(delta: WorldGeometryDelta) {
+  if (!snapshot.value) return;
+  const byId = new Map(delta.elements.map((e) => [e.id, e.corners]));
+  for (const el of snapshot.value.elements) {
+    const next = byId.get(el.id);
+    if (next) {
+      el.corners = next;
+    }
+  }
+  overlaySync.scheduleSyncOverlayHitRegions();
 }
 
-function onGlobalPointerDownDeselect(e: PointerEvent) {
-  if (modalBlockingOnThisViewport.value) return;
-  if (e.button === 1) return;
-  const target = e.target instanceof Element ? e.target : null;
+function onElementPointerDown(targetId: string, ev: PointerEvent) {
+  if (ev.button !== 0) return;
+  dispatch({ type: 'select-target', targetId, additive: ev.ctrlKey || ev.metaKey });
+  const mon = myMonitor.value;
+  if (!mon) return;
+  const startDesktop = monitorCssToDesktop({ x: ev.clientX, y: ev.clientY }, mon);
+  dispatch({
+    type: 'drag-move-start',
+    targetId,
+    startDesktop,
+    sourceMonitorId: mon.id,
+  });
+  const onUp = () => {
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    dispatch({ type: 'drag-move-end' });
+  };
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function onRootPointerDown(ev: PointerEvent) {
+  const target = ev.target as HTMLElement | null;
   if (
     target?.closest(
-      '.ac-gizmo-layer, .ac-canvas-item, .ac-crop-ghost, .ac-draw-hit-poly, .ac-layers-scroll, .ac-layers-add-row',
+      '.ac-control-bar, .ac-element-toolbar, .ac-settings-backdrop, .ac-prompt-backdrop, .ac-hotkey-window, .ac-scale-window',
     )
   ) {
     return;
   }
-  sendCmd({ type: 'select', id: null });
+  dispatch({ type: 'clear-selection' });
 }
 
-function onKey(type: 'keydown' | 'keyup', e: KeyboardEvent) {
-  if (type === 'keydown' && e.code === 'Escape') {
-    if (unavailableDialogInfoOnThisViewport.value) {
-      e.preventDefault();
-      sendCmd({ type: 'close-unavailable' });
-      return;
-    }
-    if (settingsOpenOnThisViewport.value) {
-      e.preventDefault();
-      sendCmd({ type: 'close-settings' });
-      return;
-    }
+function onRootDragOver(ev: DragEvent) {
+  ev.preventDefault();
+}
+
+function onRootDrop(ev: DragEvent) {
+  ev.preventDefault();
+  openerHost?.forwardDrop(ev.dataTransfer);
+}
+
+function onWindowKeyDown(ev: KeyboardEvent) {
+  if (ev.key === 'F12' && isDebugBuild.value) {
+    ev.preventDefault();
+    void toggleOsDevtools(myWindowLabel);
+    return;
   }
-  if (modalBlockingOnThisViewport.value) return;
-  const activeTag = (document.activeElement?.tagName || '').toLowerCase();
-  if (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select') return;
-  sendCmd({
-    type: 'penpa-key',
-    eventType: type,
-    key: e.key,
-    code: e.code,
-    keyCode: e.keyCode,
-    ctrlKey: e.ctrlKey,
-    shiftKey: e.shiftKey,
-    altKey: e.altKey,
-    metaKey: e.metaKey,
-    repeat: e.repeat,
-  });
+  const snap = snapshot.value;
+  if (!snap) return;
+  if (ev.key === 'Escape') {
+    if (snap.unavailableReasonKey) {
+      dispatch({ type: 'close-unavailable' });
+    } else if (snap.settingsOpen) {
+      dispatch({ type: 'close-settings' });
+    } else if (snap.scaleWindowOpen) {
+      dispatch({ type: 'close-global-scale' });
+    } else if (snap.hotkeyWindowOpen) {
+      dispatch({ type: 'close-hotkeys' });
+    } else if (snap.selectedTargetIds.length > 0) {
+      dispatch({ type: 'clear-selection' });
+    }
+    return;
+  }
+  if (
+    (ev.key === 'Delete' || ev.key === 'Backspace') &&
+    snap.selectedTargetIds.length > 0 &&
+    !(ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement)
+  ) {
+    ev.preventDefault();
+    dispatch({ type: 'remove-targets', targetIds: snap.selectedTargetIds });
+    return;
+  }
+  if (
+    snap.simpleOverlayResetHotkey &&
+    !snap.overlayFullCanvas &&
+    snap.workspaceMode === 'overlay' &&
+    matchesHotkey(ev, snap.simpleOverlayResetHotkey)
+  ) {
+    ev.preventDefault();
+    dispatch({ type: 'reset-simple-overlay-workspace' });
+  }
 }
 
-const onKeyDown = (e: KeyboardEvent) => onKey('keydown', e);
-const onKeyUp = (e: KeyboardEvent) => onKey('keyup', e);
-const unlisteners: Array<() => void> = [];
+function onWindowFocus() {
+  openerHost?.notifyChildFocus(myWindowLabel);
+}
 
-onMounted(async () => {
-  window.addEventListener('pointerdown', onGlobalPointerDownDeselect, true);
-  window.addEventListener('contextmenu', onWindowContextMenu);
-  window.addEventListener('keydown', onKeyDown);
-  window.addEventListener('keyup', onKeyUp);
-  isDebugBuild = await getIsDebugBuild();
-  monitors.value = await getOsMonitors();
+function onWindowBlur() {
+  openerHost?.notifyChildBlur(myWindowLabel);
+}
 
-  const applySnapshot = (nextSnap: WorldStateSnapshot) => {
-    snapshot.value = nextSnap;
-    if (Array.isArray(nextSnap.monitors) && nextSnap.monitors.length > 0) {
-      monitors.value = nextSnap.monitors;
-    }
-    const imgs = nextSnap.elements.filter(
-      (e): e is SerializedImageElement => e.kind === 'image',
-    );
-    void ensureImageBlobsLoaded(imgs);
-  };
+function onContextMenu(ev: MouseEvent) {
+  if (!isDebugBuild.value) ev.preventDefault();
+}
 
-  const applyGeometryDelta = (delta: WorldGeometryDelta) => {
-    if (!snapshot.value) return;
-    const map = delta.cornersById;
-    snapshot.value = {
-      ...snapshot.value,
-      rev: delta.rev,
-      elements: snapshot.value.elements.map((el) =>
-        map[el.id] ? { ...el, corners: map[el.id] } : el,
-      ),
-    };
-  };
+const cleanups: Array<() => void> = [];
 
-  // Same-renderer linked mode (Windows WebView2 & macOS WKWebView):
-  // Route ALL state, events, and GPU resources synchronously through `main`'s SharedMultiMonitorHost.
-  // Never register Tauri `curWin.listen(...)` inside a linked child window (on macOS WKWebView,
-  // `wry` shares `main`'s WKUserContentController and skips child IPC handlers!).
-  const openerHost = getOpenerSharedHost();
+onMounted(() => {
+  void getIsDebugBuild().then((v) => {
+    isDebugBuild.value = v;
+  });
   if (openerHost) {
-    const refreshSharedBridges = () => {
-      sharedBridges.value = new Map(openerHost.getAllDockBridges());
-    };
-    const refreshSharedStreams = () => {
-      sharedScreenStreams.value = new Map(openerHost.getAllScreenStreams());
-    };
-    refreshSharedBridges();
-    refreshSharedStreams();
-    unlisteners.push(openerHost.subscribeDockBridges(refreshSharedBridges));
-    unlisteners.push(openerHost.subscribeScreenStreams(refreshSharedStreams));
-    unlisteners.push(
-      openerHost.subscribeMonitors((list) => {
-        if (Array.isArray(list)) monitors.value = list;
+    // Hydrate existing dock bridges for zero-copy WebGL rendering
+    for (const g of gridElements.value) {
+      const b = openerHost.getDockBridge(g.id);
+      if (b) dockBridges.value.set(g.id, b);
+    }
+    cleanups.push(
+      openerHost.subscribeWorldState((next) => {
+        snapshot.value = next;
       }),
     );
-    unlisteners.push(openerHost.subscribeWorldState(applySnapshot));
-    unlisteners.push(openerHost.subscribeWorldGeometryDelta(applyGeometryDelta));
-    unlisteners.push(
-      openerHost.subscribeCursorPos(myWindowLabel, (x, y) => {
-        evaluateHoverAt(x, y);
+    cleanups.push(
+      openerHost.subscribeGeometryDelta((delta) => {
+        applyGeometryDelta(delta);
       }),
     );
-    unlisteners.push(
-      openerHost.subscribeThemeTokens((tokens) => {
-        const rootStyle = document.documentElement.style;
-        for (const [k, v] of Object.entries(tokens)) {
-          rootStyle.setProperty(k, v);
+    cleanups.push(
+      openerHost.subscribeDockBridge((gid, bridge) => {
+        const next = new Map(dockBridges.value);
+        if (bridge) next.set(gid, bridge);
+        else next.delete(gid);
+        dockBridges.value = next;
+      }),
+    );
+    cleanups.push(
+      openerHost.subscribeOverlayCursor(myWindowLabel, (x, y) => {
+        const hoveredId = projection.evaluateHoverLockedTargetAt(x, y, selectedIdSet.value);
+        if (hoveredId !== (snapshot.value?.hoveredLockedId ?? null)) {
+          dispatch({ type: 'set-hover-locked', targetId: hoveredId });
         }
       }),
     );
-
-    const initialSnap = openerHost.getLatestWorldState();
-    if (initialSnap) {
-      applySnapshot(initialSnap);
-    } else {
-      sendCmd({ type: 'request-snapshot', fromLabel: myWindowLabel });
-    }
-  } else {
-    // Fallback for standalone separate-process viewport window
-    try {
-      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
-      const curWin = getCurrentWebviewWindow();
-      const winLabel = curWin.label;
-
-      unlisteners.push(
-        await curWin.listen<MonitorDescriptor[]>('monitors-changed', (ev) => {
-          if (Array.isArray(ev.payload)) monitors.value = ev.payload;
-        }),
-      );
-      unlisteners.push(
-        await curWin.listen<WorldStateSnapshot>('world-state', (ev) => {
-          if (ev.payload) applySnapshot(ev.payload);
-        }),
-      );
-      unlisteners.push(
-        await curWin.listen<WorldGeometryDelta>('world-geometry-delta', (ev) => {
-          if (ev.payload) applyGeometryDelta(ev.payload);
-        }),
-      );
-      unlisteners.push(
-        await curWin.listen<GridFrameMeta>('grid-frame-ready', (ev) => {
-          if (ev.payload) void fetchRemoteFrame(ev.payload);
-        }),
-      );
-      unlisteners.push(
-        await curWin.listen<[number, number]>('overlay-cursor-pos', (ev) => {
-          if (Array.isArray(ev.payload)) {
-            evaluateHoverAt(ev.payload[0], ev.payload[1]);
-          }
-        }),
-      );
-      unlisteners.push(
-        await curWin.listen<Record<string, string>>('app-theme-sync', (ev) => {
-          if (ev.payload) {
-            const rootStyle = document.documentElement.style;
-            for (const [k, v] of Object.entries(ev.payload)) {
-              rootStyle.setProperty(k, v);
-            }
-          }
-        }),
-      );
-
-      const existingMetas = await getAllGridFrameMetas();
-      for (const meta of existingMetas) {
-        void fetchRemoteFrame(meta);
-      }
-
-      sendCmd({ type: 'request-snapshot', fromLabel: winLabel });
-    } catch {
-      // ignore
-    }
   }
-
-  await syncHitRegions();
-  await notifyOsViewportReady(myWindowLabel);
+  window.addEventListener('focus', onWindowFocus);
+  window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('keydown', onWindowKeyDown);
+  window.addEventListener('contextmenu', onContextMenu);
+  void notifyViewportReady(myWindowLabel);
+  overlaySync.scheduleSyncOverlayHitRegions();
 });
 
 onBeforeUnmount(() => {
-  window.removeEventListener('pointerdown', onGlobalPointerDownDeselect, true);
-  window.removeEventListener('contextmenu', onWindowContextMenu);
-  window.removeEventListener('keydown', onKeyDown);
-  window.removeEventListener('keyup', onKeyUp);
-  for (const un of unlisteners) un();
-  for (const src of imageSrcMap.value.values()) {
-    if (src.startsWith('blob:')) URL.revokeObjectURL(src);
+  overlaySync.cancelSyncOverlayHitRegions();
+  for (const fn of cleanups) fn();
+  cleanups.length = 0;
+  for (const url of localImageUrls.value.values()) {
+    URL.revokeObjectURL(url);
   }
+  localImageUrls.value.clear();
+  window.removeEventListener('focus', onWindowFocus);
+  window.removeEventListener('blur', onWindowBlur);
+  window.removeEventListener('keydown', onWindowKeyDown);
+  window.removeEventListener('contextmenu', onContextMenu);
 });
 </script>
 
 <template>
-  <main class="ac-root">
-    <template v-for="el in visibleIntersectingElements" :key="el.id">
-      <PerspectiveOverlay
-        v-if="el.kind === 'grid'"
-        :element="el"
-        :bridge="sharedBridges.get(el.id) ?? null"
-        :remote-frame="sharedBridges.has(el.id) ? null : (remoteFrames.get(el.id) ?? null)"
-        :remote-bounds="snapshot?.gridBoundsById[el.id] ?? null"
-        :has-dom-backdrop="false"
+  <main
+    v-if="snapshot"
+    class="ac-root"
+    @pointerdown="onRootPointerDown"
+    @dragenter.prevent
+    @dragover="onRootDragOver"
+    @drop="onRootDrop"
+  >
+    <div class="ac-workspace-layer" :inert="isAnyModalOpenHere">
+      <template v-for="el in projection.sortedVisibleElementsOnMonitor.value" :key="el.id">
+        <PerspectiveOverlay
+          v-if="el.kind === 'grid'"
+          :element="el"
+          :bridge="dockBridges.get(el.id) ?? null"
+          :has-dom-backdrop="fullCanvasEnabled"
+          :viewport-transform="viewportTransform"
+          :selected="selectedIdSet.has(el.id)"
+          :multi-selected="snapshot.selectedTargetIds.length >= 2 && selectedIdSet.has(el.id)"
+          :grouped="fullCanvasEnabled && groupedElementIdSet.has(el.id)"
+          :crop-draft="null"
+          :space-panning="false"
+          @select="(id, additive) => dispatch({ type: 'select-target', targetId: id, additive })"
+          @draw-interact="dispatch({ type: 'grid-draw-interact', gridId: el.id })"
+          @quad-geometry-change="(q) => gridOuterQuads.set(el.id, q)"
+          @pointerdown.stop="!el.locked && onElementPointerDown(el.id, $event)"
+        />
+        <MediaElementView
+          v-else-if="el.kind === 'image'"
+          :element="el"
+          :stream="null"
+          :viewport-transform="viewportTransform"
+          :selected="selectedIdSet.has(el.id)"
+          :multi-selected="snapshot.selectedTargetIds.length >= 2 && selectedIdSet.has(el.id)"
+          :grouped="fullCanvasEnabled && groupedElementIdSet.has(el.id)"
+          :crop-draft="null"
+          :space-panning="false"
+          @select="(id, additive) => dispatch({ type: 'select-target', targetId: id, additive })"
+          @pointerdown.stop="!el.locked && onElementPointerDown(el.id, $event)"
+        />
+      </template>
+
+      <TransformGizmo
+        :selected-targets="projection.selectedTargetsOnMonitor.value"
+        :hovered-target="hoveredTarget"
         :viewport-transform="viewportTransform"
-        :world-bounded-to-viewport="false"
-        :selected="isElementVisuallySelected(el.id)"
-        :multi-selected="(snapshot?.selectedTargetIds.length ?? 0) >= 2 && isElementVisuallySelected(el.id)"
-        :grouped="fullCanvasEnabled && !!getParentGroup(el.id, groups)"
-        :crop-draft="snapshot?.cropDraft?.elementId === el.id ? snapshot.cropDraft : null"
-        :space-panning="false"
-        @select="(id, additive) => sendCmd({ type: 'select', id, additive })"
-        @focus-multi-member="(id) => sendCmd({ type: 'focus-multi-member', id })"
-        @draw-interact="(id) => sendCmd({ type: 'draw-interact', gridId: id })"
-        @remote-pointer="handleRemotePointer"
-        @move-start="(id) => sendCmd({ type: 'move-start', leafId: id })"
-        @translate-by="(id, dx, dy) => sendCmd({ type: 'translate-by', leafId: id, dxWorld: dx, dyWorld: dy })"
-        @move-end="sendCmd({ type: 'move-end' })"
-        @update-corners="(id, corners) => sendCmd({ type: 'update-target', id, patch: { corners } })"
-        @update-crop-draft="(draft) => sendCmd({ type: 'update-crop-draft', draft })"
-        @toggle-crop="(id) => sendCmd({ type: 'start-crop', id })"
-        @quad-geometry-change="(q) => setGridOuterQuad(el.id, q)"
+        :show-layer-order-actions="fullCanvasEnabled"
+        :allow-delete="fullCanvasEnabled"
+        :button-display-mode="snapshot.buttonDisplayMode"
+        :crop-draft="null"
+        :show-selection-toolbar="projection.showSelectionToolbarOnMonitor.value"
+        :can-attach-window="snapshot.workspaceMode === 'overlay'"
+        :attached-targets="snapshot.attachedTargets"
+        @update-element="(id, patch) => patch.corners && dispatch({ type: 'update-corners', targetId: id, corners: patch.corners })"
+        @update-quad-mode="(id) => dispatch({ type: 'toggle-quad-mode', targetIds: [id] })"
+        @reset-size="(ids) => dispatch({ type: 'reset-size', targetIds: ids })"
+        @group-selected="dispatch({ type: 'group-targets', targetIds: snapshot.selectedTargetIds })"
+        @ungroup-target="(id) => dispatch({ type: 'ungroup-target', groupId: id })"
+        @toggle-visible="(ids) => dispatch({ type: 'toggle-visible', targetIds: ids })"
+        @toggle-passthrough="(id) => dispatch({ type: 'toggle-passthrough', targetIds: [id] })"
+        @toggle-dock="(ids) => dispatch({ type: 'toggle-dock', targetIds: ids })"
+        @toggle-attach="(ids) => dispatch({ type: 'toggle-attach', targetIds: ids, monitorId })"
+        @bring-front="(ids) => ids[0] && dispatch({ type: 'move-up', targetId: ids[0] })"
+        @send-back="(ids) => ids[0] && dispatch({ type: 'move-down', targetId: ids[0] })"
+        @remove-element="(ids) => dispatch({ type: 'remove-targets', targetIds: ids })"
+        @unlock-element="(id) => dispatch({ type: 'unlock-targets', targetIds: [id] })"
+        @lock-element="(ids) => dispatch({ type: 'lock-targets', targetIds: ids })"
+        @toolbar-bounds-change="toolbarRect = $event"
+        @hover-toolbar-bounds-change="hoverToolbarRect = $event"
       />
-      <MediaElementView
-        v-else-if="(el.kind === 'image' && el.src) || (el.kind === 'screen' && sharedScreenStreams.has(el.streamId))"
-        :element="el"
-        :stream="el.kind === 'screen' ? (sharedScreenStreams.get(el.streamId) ?? null) : null"
-        :viewport-transform="viewportTransform"
-        :world-bounded-to-viewport="false"
-        :selected="isElementVisuallySelected(el.id)"
-        :multi-selected="(snapshot?.selectedTargetIds.length ?? 0) >= 2 && isElementVisuallySelected(el.id)"
-        :grouped="fullCanvasEnabled && !!getParentGroup(el.id, groups)"
-        :crop-draft="snapshot?.cropDraft?.elementId === el.id ? snapshot.cropDraft : null"
-        :space-panning="false"
-        @select="(id, additive) => sendCmd({ type: 'select', id, additive })"
-        @focus-multi-member="(id) => sendCmd({ type: 'focus-multi-member', id })"
-        @move-start="(id) => sendCmd({ type: 'move-start', leafId: id })"
-        @translate-by="(id, dx, dy) => sendCmd({ type: 'translate-by', leafId: id, dxWorld: dx, dyWorld: dy })"
-        @move-end="sendCmd({ type: 'move-end' })"
-        @update-corners="(id, corners) => sendCmd({ type: 'update-target', id, patch: { corners } })"
-        @update-crop-draft="(draft) => sendCmd({ type: 'update-crop-draft', draft })"
-        @update-natural-size="(id, w, h) => sendCmd({ type: 'update-natural-size', id, w, h })"
-        @toggle-crop="(id) => sendCmd({ type: 'start-crop', id })"
+
+      <ControlBar
+        v-if="showControlBarHere"
+        platform="tauri"
+        :can-switch-overlay="true"
+        :can-screen-capture="false"
+        :can-pin-window="true"
+        :always-on-top="snapshot.alwaysOnTop"
+        :full-canvas-enabled="fullCanvasEnabled"
+        :backdrop-mode="snapshot.workspaceMode"
+        :layers-visible="layersVisible"
+        :elements="activeLayerTargets"
+        :selected-ids="snapshot.selectedTargetIds"
+        :button-display-mode="snapshot.buttonDisplayMode"
+        :global-scale="snapshot.globalScale"
+        :show-unavailable-options="false"
+        :initial-bar-override="snapshot.barByMonitor[monitorId] ?? null"
+        :delegate-persistence="true"
+        :attached-targets="snapshot.attachedTargets"
+        @update:backdrop-mode="(mode) => dispatch({ type: 'set-workspace-mode', mode })"
+        @update:layers-visible="layersVisible = $event"
+        @update:always-on-top="dispatch({ type: 'toggle-always-on-top' })"
+        @unavailable-click="(key) => dispatch({ type: 'show-unavailable', key, monitorId })"
+        @add-grid="dispatch({ type: 'add-grid', monitorId })"
+        @add-image="dispatch({ type: 'add-image', monitorId })"
+        @select-element="(id, additive) => dispatch({ type: 'select-target', targetId: id, additive })"
+        @toggle-visible="(id) => dispatch({ type: 'toggle-visible', targetIds: [id] })"
+        @toggle-lock="(id) => { const t = activeLayerTargets.find((x) => x.id === id); if (t) dispatch({ type: t.locked ? 'unlock-targets' : 'lock-targets', targetIds: [id] }); }"
+        @toggle-passthrough="(id) => dispatch({ type: 'toggle-passthrough', targetIds: [id] })"
+        @toggle-dock="(id) => dispatch({ type: 'toggle-dock', targetIds: [id] })"
+        @detach-element="(id) => dispatch({ type: 'detach-targets', targetIds: [id] })"
+        @move-up="(id) => dispatch({ type: 'move-up', targetId: id })"
+        @move-down="(id) => dispatch({ type: 'move-down', targetId: id })"
+        @reorder-element="(id, idx) => dispatch({ type: 'reorder-element', id, targetDisplayIndex: idx })"
+        @remove-element="(id) => dispatch({ type: 'remove-targets', targetIds: [id] })"
+        @rename-element="(id, label) => dispatch({ type: 'rename-target', targetId: id, label })"
+        @open-settings="dispatch({ type: 'open-settings', monitorId })"
+        @close-overlay="dispatch({ type: 'close-app' })"
+        @bounds-change="barRect = $event"
+        @bar-state-change="(state) => dispatch({ type: 'bar-state-change', monitorId, state })"
+        @bar-interaction-lock="(locked) => dispatch({ type: 'bar-interaction-lock', locked })"
       />
-    </template>
 
-    <TransformGizmo
-      :selected-targets="selectedTargets"
-      :show-selection-toolbar="showSelectionToolbarOnThisViewport"
-      :can-attach-window="snapshot?.backdropMode === 'overlay'"
-      :attached-targets="snapshot?.attachedTargets ?? {}"
-      :crop-draft="snapshot?.cropDraft ?? null"
-      :hovered-target="hoveredTarget"
-      :linked-highlight-quad="linkedHighlightGridQuad"
-      :viewport-transform="viewportTransform"
-      :world-bounded-to-viewport="false"
-      :show-layer-order-actions="fullCanvasEnabled"
-      :allow-delete="fullCanvasEnabled"
-      :button-display-mode="buttonDisplayMode"
-      :grid-bounds="
-        singleSelectedTarget?.kind === 'grid'
-          ? snapshot?.gridBoundsById[singleSelectedTarget.id]
-          : undefined
-      "
-      @resize-start="(id) => sendCmd({ type: 'resize-start', id })"
-      @resize-end="sendCmd({ type: 'resize-end' })"
-      @update-element="(id, patch) => sendCmd({ type: 'update-target', id, patch })"
-      @update-quad-mode="(id, mode) => sendCmd({ type: 'update-quad-mode', id, mode })"
-      @reset-size="(id) => sendCmd({ type: 'reset-size', id })"
-      @start-crop="(id) => sendCmd({ type: 'start-crop', id })"
-      @update-crop-draft="(draft) => sendCmd({ type: 'update-crop-draft', draft })"
-      @commit-crop="sendCmd({ type: 'commit-crop' })"
-      @cancel-crop="sendCmd({ type: 'cancel-crop' })"
-      @group-selected="sendCmd({ type: 'group-selected' })"
-      @ungroup-target="(id) => sendCmd({ type: 'ungroup-target', id })"
-      @toggle-visible="(ids) => sendCmd({ type: 'toggle-visible', ids, source: 'toolbar' })"
-      @toggle-passthrough="(id) => sendCmd({ type: 'toggle-passthrough', id })"
-      @toggle-dock="(ids) => sendCmd({ type: 'toggle-dock', ids })"
-      @toggle-attach="(ids) => sendCmd({ type: 'toggle-attach-window', ids })"
-      @bring-front="(ids) => sendCmd({ type: 'bring-front', ids })"
-      @send-back="(ids) => sendCmd({ type: 'send-back', ids })"
-      @remove-element="(ids) => sendCmd({ type: 'remove-targets', ids })"
-      @lock-element="(ids) => sendCmd({ type: 'lock-targets', ids })"
-      @unlock-element="(id) => sendCmd({ type: 'unlock-target', id })"
-      @toolbar-bounds-change="(r) => (toolbarRect = r)"
-      @hover-toolbar-bounds-change="(r) => (hoverToolbarRect = r)"
-    />
+      <GlobalScaleWindow
+        v-if="isModalHere && snapshot.scaleWindowOpen"
+        :visible="snapshot.scaleWindowOpen"
+        :global-scale="snapshot.globalScale"
+        @update:visible="(v) => !v && dispatch({ type: 'close-global-scale' })"
+        @update:global-scale="(scale) => dispatch({ type: 'set-global-scale', scale })"
+        @bounds-change="scaleWindowRect = $event"
+      />
 
-    <!-- Active-cursor-monitor Main Control Bar -->
-    <ControlBar
-      v-if="showControlBarOnThisViewport && snapshot"
-      :layers-visible="snapshot.layersVisible"
-      :always-on-top="snapshot.alwaysOnTop"
-      :backdrop-mode="snapshot.backdropMode"
-      platform="tauri"
-      :can-switch-overlay="snapshot.canSwitchOverlay"
-      :can-screen-capture="snapshot.canScreenCapture"
-      :can-pin-window="true"
-      :full-canvas-enabled="fullCanvasEnabled"
-      :elements="activeLayerTargets"
-      :selected-ids="snapshot.selectedTargetIds"
-      :button-display-mode="buttonDisplayMode"
-      :global-scale="snapshot.globalScale"
-      :show-unavailable-options="snapshot.showUnavailableOptions"
-      :initial-bar-override="getInitialBarOverride()"
-      :delegate-persistence="true"
-      @update:layers-visible="(v) => sendCmd({ type: 'set-layers-visible', visible: v })"
-      @update:always-on-top="(v) => sendCmd({ type: 'set-always-on-top', pinned: v })"
-      @update:backdrop-mode="(m) => sendCmd({ type: 'set-backdrop-mode', mode: m })"
-      @unavailable-click="(k) => sendCmd({ type: 'dock-unavailable', key: k })"
-      @add-grid="sendCmd({ type: 'add-grid' })"
-      @add-image="sendCmd({ type: 'add-image' })"
-      @add-screen="sendCmd({ type: 'add-screen' })"
-      @select-element="(id, additive) => sendCmd({ type: 'select', id, additive })"
-      @toggle-visible="(id) => sendCmd({ type: 'toggle-visible', ids: [id], source: 'layers' })"
-      @toggle-lock="(id) => { const t = activeLayerTargets.find((x) => x.id === id); if (t?.locked) sendCmd({ type: 'unlock-target', id }); else sendCmd({ type: 'lock-targets', ids: [id] }); }"
-      @toggle-passthrough="(id) => sendCmd({ type: 'toggle-passthrough', id })"
-      @toggle-dock="(id) => sendCmd({ type: 'toggle-dock', ids: [id] })"
-      @move-up="(id) => sendCmd({ type: 'move-layer-order', id, dir: 'up' })"
-      @move-down="(id) => sendCmd({ type: 'move-layer-order', id, dir: 'down' })"
-      @remove-element="(id) => sendCmd({ type: 'remove-targets', ids: [id] })"
-      @rename-element="(id, label) => sendCmd({ type: 'rename-target', id, label })"
-      @open-settings="sendCmd({ type: 'open-settings', monitorId: myMonitor?.id })"
-      @close-overlay="sendCmd({ type: 'close-overlay' })"
-      @bar-state-change="handleSecondaryBarStateChange"
-      @bounds-change="(r) => (barRect = r)"
-    />
+      <HotkeyWindow
+        v-if="isModalHere && snapshot.hotkeyWindowOpen"
+        :visible="snapshot.hotkeyWindowOpen"
+        :hotkey="snapshot.simpleOverlayResetHotkey"
+        :global-scale="snapshot.globalScale"
+        @update:visible="(v) => !v && dispatch({ type: 'close-hotkeys' })"
+        @update:hotkey="(binding) => dispatch({ type: 'set-reset-hotkey', binding })"
+        @bounds-change="hotkeyWindowRect = $event"
+      />
+    </div>
 
-    <!-- Settings Modal (opens directly on this monitor when triggered from this monitor!) -->
     <SettingsDialog
-      v-if="snapshot"
-      :open="settingsOpenOnThisViewport"
-      :custom-css-enabled="snapshot.customCssEnabled"
-      :custom-css="snapshot.customCss"
+      v-if="isModalHere"
+      :open="snapshot.settingsOpen"
+      platform="tauri"
+      :custom-css-enabled="false"
+      custom-css=""
       :button-display-mode="snapshot.buttonDisplayMode"
       :global-scale="snapshot.globalScale"
-      :penpa-scale="snapshot.penpaScale"
-      :penpa-blur-opacity="snapshot.penpaBlurOpacity"
-      :overlay-full-canvas="snapshot.fullCanvasEnabled"
+      :penpa-scale="1"
+      :penpa-blur-opacity="0.85"
+      :overlay-full-canvas="snapshot.overlayFullCanvas"
       :multi-monitor-enabled="snapshot.multiMonitorEnabled"
-      :show-unavailable-options="snapshot.showUnavailableOptions"
-      platform="tauri"
-      :highlight-key="snapshot.highlightSettingKey"
-      :highlight-tick="snapshot.highlightSettingTick"
-      @update:open="(v) => { if (!v) sendCmd({ type: 'close-settings' }); }"
-      @update:custom-css-enabled="(v) => sendCmd({ type: 'update-settings', patch: { customCssEnabled: v } })"
-      @update:custom-css="(v) => sendCmd({ type: 'update-settings', patch: { customCss: v } })"
-      @update:button-display-mode="(v) => sendCmd({ type: 'update-settings', patch: { buttonDisplayMode: v } })"
-      @update:global-scale="(v) => sendCmd({ type: 'update-settings', patch: { globalScale: v } })"
-      @update:penpa-scale="(v) => sendCmd({ type: 'update-settings', patch: { penpaScale: v } })"
-      @update:penpa-blur-opacity="(v) => sendCmd({ type: 'update-settings', patch: { penpaBlurOpacity: v } })"
-      @update:overlay-full-canvas="(v) => sendCmd({ type: 'update-settings', patch: { overlayFullCanvas: v } })"
-      @update:multi-monitor-enabled="(v) => sendCmd({ type: 'update-settings', patch: { multiMonitorEnabled: v } })"
-      @update:show-unavailable-options="(v) => sendCmd({ type: 'update-settings', patch: { showUnavailableOptions: v } })"
-      @unavailable-click="(k) => sendCmd({ type: 'dock-unavailable', key: k })"
+      :show-unavailable-options="false"
+      @update:open="(v) => !v && dispatch({ type: 'close-settings' })"
+      @update:button-display-mode="(mode) => dispatch({ type: 'set-button-display-mode', mode })"
+      @update:overlay-full-canvas="(enabled) => dispatch({ type: 'set-overlay-full-canvas', enabled })"
+      @update:multi-monitor-enabled="(enabled) => dispatch({ type: 'set-multi-monitor-enabled', enabled })"
+      @unavailable-click="(key) => dispatch({ type: 'show-unavailable', key, monitorId })"
+      @open-hotkeys="dispatch({ type: 'open-hotkeys', monitorId })"
+      @open-global-scale="dispatch({ type: 'open-global-scale', monitorId })"
     />
 
-    <!-- Unavailable Option Explanation Dialog -->
-    <div
-      v-if="unavailableDialogInfoOnThisViewport"
-      class="ac-prompt-backdrop ac-unavailable-backdrop"
-      @pointerdown.self="sendCmd({ type: 'close-unavailable' })"
-    >
-      <section
-        class="ac-prompt-card"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="messages.unavailable.ariaLabel"
+    <UnavailableDialog
+      :reason-key="isModalHere ? snapshot.unavailableReasonKey : null"
+      @close="dispatch({ type: 'close-unavailable' })"
+    />
+
+    <Transition name="ac-toast">
+      <div
+        v-if="snapshot.hostToast && (showControlBarHere || isModalHere)"
+        :key="snapshot.hostToast.key"
+        class="ac-host-toast"
+        role="status"
+        aria-live="polite"
       >
-        <div class="ac-prompt-title">{{ unavailableDialogInfoOnThisViewport.title }}</div>
-        <p class="ac-prompt-body">{{ unavailableDialogInfoOnThisViewport.body }}</p>
-        <div class="ac-prompt-actions">
-          <button class="ac-btn active" @click="sendCmd({ type: 'close-unavailable' })">
-            {{ messages.unavailable.ok }}
-          </button>
-        </div>
-      </section>
-    </div>
+        {{ snapshot.hostToast.message }}
+      </div>
+    </Transition>
   </main>
 </template>
 
 <style scoped>
-.ac-prompt-backdrop {
+.ac-root {
   position: fixed;
   inset: 0;
-  z-index: 1200;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: calc(16px + var(--ac-safe-top, 0px)) calc(16px + var(--ac-safe-right, 0px))
-    calc(16px + var(--ac-safe-bottom, 0px)) calc(16px + var(--ac-safe-left, 0px));
-  background: color-mix(in srgb, var(--md-sys-color-scrim) 52%, transparent);
-  pointer-events: auto;
+  overflow: hidden;
+  background: transparent;
 }
 
-.ac-unavailable-backdrop {
-  z-index: 1250;
+.ac-workspace-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
 }
 
-.ac-prompt-card {
-  width: min(380px, calc((100vw - 32px) / var(--ac-ui-scale, 1)));
-  transform: scale(var(--ac-ui-scale, 1));
-  transform-origin: center center;
-  padding: 16px 18px;
-  border-radius: 20px;
-  background: var(--md-sys-color-surface-container);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.ac-prompt-title {
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--md-sys-color-on-surface);
-}
-
-.ac-prompt-body {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--md-sys-color-on-surface-variant);
-}
-
-.ac-prompt-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 4px;
+.ac-host-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(28px + var(--ac-safe-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 500;
+  padding: calc(8px * var(--ac-ui-scale, 1)) calc(16px * var(--ac-ui-scale, 1));
+  border-radius: 999px;
+  background: var(--md-sys-color-inverse-surface);
+  color: var(--md-sys-color-inverse-on-surface);
+  font-size: calc(13px * var(--ac-ui-scale, 1));
+  font-weight: 500;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
 }
 </style>

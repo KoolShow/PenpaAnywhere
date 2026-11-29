@@ -22,7 +22,6 @@ const props = defineProps<{
   element: MediaElement;
   stream: MediaStream | null;
   viewportTransform: WorldViewportTransform;
-  worldBoundedToViewport: boolean;
   selected: boolean;
   multiSelected?: boolean;
   grouped?: boolean;
@@ -111,12 +110,24 @@ const containerStyle = computed(() => {
     { x: 0, y: refH },
   ];
   const H = computeHomography(src, vp);
+  if (!H) {
+    return {
+      left: '0px',
+      top: '0px',
+      width: `${refW}px`,
+      height: `${refH}px`,
+      opacity: '0',
+      pointerEvents: 'none' as const,
+      transform: 'none',
+      zIndex: baseZ,
+    };
+  }
   return {
     left: '0px',
     top: '0px',
     width: `${refW}px`,
     height: `${refH}px`,
-    transform: H ? homographyToCssMatrix3d(H) : 'none',
+    transform: homographyToCssMatrix3d(H),
     transformOrigin: '0 0',
     zIndex: baseZ,
   };
@@ -154,7 +165,6 @@ const { beginDrag, beginCropPan } = useWholeElementDrag({
   getElement: () => props.element,
   getCropDraft: () => props.cropDraft,
   getViewport: () => props.viewportTransform,
-  isWorldBounded: () => props.worldBoundedToViewport,
   onMoveStart: (id) => emit('move-start', id),
   onTranslateBy: (id, dx, dy) => emit('translate-by', id, dx, dy),
   onUpdateCorners: (id, corners) => emit('update-corners', id, corners),
@@ -220,6 +230,15 @@ function onDoubleClick(e: MouseEvent) {
   emit('select', props.element.id, false);
   emit('toggle-crop', props.element.id);
 }
+
+function onElementKeyDown(e: KeyboardEvent) {
+  if (effectivePassThrough.value || props.element.locked) return;
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    e.stopPropagation();
+    emit('select', props.element.id, false);
+  }
+}
 </script>
 
 <template>
@@ -256,8 +275,11 @@ function onDoubleClick(e: MouseEvent) {
       'pass-through': effectivePassThrough,
     }"
     :style="containerStyle"
+    :tabindex="!element.locked && !effectivePassThrough ? 0 : undefined"
+    :aria-label="element.label || (element.kind === 'screen' ? messages.stage.screenDefaultLabel : messages.stage.imageDefaultLabel)"
     @pointerdown="onPointerDown"
     @dblclick="onDoubleClick"
+    @keydown="onElementKeyDown"
   >
     <img
       v-if="element.kind === 'image'"
@@ -306,6 +328,11 @@ function onDoubleClick(e: MouseEvent) {
   touch-action: none;
   pointer-events: auto;
   cursor: move;
+}
+
+.ac-canvas-item:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
 }
 
 .ac-canvas-item.locked {

@@ -12,11 +12,7 @@
     <string name="notification_action_unlock">透過を解除</string>
     <string name="notification_action_lock">透過を固定</string>
     <string name="notification_action_stop">終了</string>
-    <string name="toast_screenshot_composite_enabled">スクショ自動合成を有効にしました</string>
-    <string name="toast_all_files_denied_overwrite">ファイル権限が未許可のためスクショを上書きできません</string>
-    <string name="toast_all_files_granted">ファイルアクセス権限を許可しました</string>
-    <string name="toast_all_files_denied_retry">ファイル権限が未許可です。設定から再度許可できます</string>
-    <string name="toast_all_files_needed_composite">スクショ合成にはファイルアクセス権限が必要です</string>
-    <string name="toast_screenshot_composite_success">オーバーレイ全体をスクショに合成しました</string>
-    <string name="toast_screenshot_composite_failed">スクショ合成に失敗しました: %1$s</string>
+    <string name="toast_image_load_failed">選択した画像を読み込めませんでした</string>
+    <string name="toast_switch_image_mode_failed">画像モードへの切り替えに失敗しました</string>
+    <string name="toast_press_back_again_exit_image_mode">もう一度戻るを押すと画像モードを終了します</string>
 </resources>
