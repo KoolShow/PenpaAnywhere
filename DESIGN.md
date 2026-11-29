@@ -16,7 +16,7 @@ Keep the existing draggable window shell. Center the scale comparison above the 
 Reuse `MdSlider` and existing MD3 action buttons, including their focus, hover, active, and disabled states. The comparison displays the entry scale on the left and the live preview on the right.
 
 ## 6. Motion
-Update the readout directly with the slider. Keep the editor at its entry scale during the preview.
+Update the target number and its font size with the slider. Keep the editor shell and entry number at their entry scale during the preview.
 
 ## 7. Accessibility
 Keep localized dialog and slider names and keyboard access. Cancel, close, and Escape discard the preview; Done keeps it.

@@ -284,7 +284,9 @@ onBeforeUnmount(() => {
       <div class="ac-sw-readout-row">
         <span>{{ frozenPercentLabel }}</span>
         <MdIcon class="ac-sw-arrow" name="arrow_forward" :size="28" />
-        <span class="ac-sw-current-val">{{ currentPercentLabel }}</span>
+        <span class="ac-sw-current-val" :style="{ fontSize: `${globalScale / frozenScale}em` }">
+          {{ currentPercentLabel }}
+        </span>
       </div>
 
       <div class="ac-sw-slider-wrap">
@@ -400,7 +402,7 @@ onBeforeUnmount(() => {
   width: max-content;
   max-width: 100%;
   align-self: center;
-  font-size: clamp(24px, 15cqi, 40px);
+  font-size: clamp(24px, 11cqi, 40px);
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1.1;
