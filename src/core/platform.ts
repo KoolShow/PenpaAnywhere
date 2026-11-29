@@ -7,13 +7,6 @@ export interface SystemGestureExclusionRect {
   h: number;
 }
 
-export interface AndroidScreenshotCompositeStatus {
-  state: 'unset' | 'enabled' | 'disabled';
-  enabled: boolean;
-  hasReadPermission: boolean;
-  hasWritePermission: boolean;
-}
-
 interface AndroidOverlayInterface {
   isOverlayMode?: () => boolean;
   isDebugBuild?: () => boolean;
@@ -23,10 +16,6 @@ interface AndroidOverlayInterface {
   getDynamicColorTokens?: () => string;
   getDynamicColorBundle?: () => string;
   getSafeAreaInsets?: () => string;
-  getScreenshotCompositeStatus?: () => string;
-  setScreenshotCompositeEnabled?: (enabled: boolean) => void;
-  respondScreenshotPrompt?: (choice: 'enable' | 'dismiss' | 'later') => void;
-  requestAllFilesPermission?: () => void;
   switchToImageActivity?: () => void;
   switchToOverlayService?: () => void;
   openExternalUrl?: (url: string) => void;
@@ -57,9 +46,6 @@ declare global {
     ) => void;
     __PENPAANYWHERE_FLUSH_STORAGE__?: () => void;
     __PENPAANYWHERE_FLUSH_ALL_ASYNC__?: (token?: string) => Promise<void>;
-    __PENPAANYWHERE_CAPTURE_OVERLAY__?: () => { active: boolean; dataUrl: string };
-    __PENPAANYWHERE_ON_SCREENSHOT_PROMPT__?: (fileName: string) => void;
-    __PENPAANYWHERE_ON_SCREENSHOT_STATUS__?: (status: AndroidScreenshotCompositeStatus) => void;
     __PENPAANYWHERE_ON_UNAVAILABLE__?: (key: string) => void;
     __PENPAANYWHERE_OPEN_EXTERNAL__?: (url: string) => void;
     __PENPAANYWHERE_DOWNLOAD__?: (filename: string, mimeType: string, base64Data: string) => void;

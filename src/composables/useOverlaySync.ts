@@ -1,16 +1,14 @@
-import { ref, type Ref } from 'vue';
+import { type Ref } from 'vue';
 import { rectToQuad, type Point2D } from '../core/homography';
 import { isElementPassThrough, type CropDraft, type GridElement, type SelectableTarget, type WorldElement } from '../core/canvasItems';
 import { worldQuadToViewport, type WorkspaceMode, type WorldViewportTransform } from '../core/world';
-import type { AndroidScreenshotCompositeStatus, RuntimePlatform, SystemGestureExclusionRect } from '../core/platform';
-import type { OverlayRefHandle } from './useCanvasScene';
+import type { RuntimePlatform, SystemGestureExclusionRect } from '../core/platform';
 
 export interface UseOverlaySyncOptions {
   platform: RuntimePlatform;
   backdropMode: Ref<WorkspaceMode>;
   isAnyModalOpen: Ref<boolean>;
   gridElements: Ref<GridElement[]>;
-  visibleElementsStable: Ref<WorldElement[]>;
   sortedVisibleElements: Ref<WorldElement[]>;
   singleSelectedTarget: Ref<SelectableTarget | null>;
   hoveredToolbarTarget: Ref<SelectableTarget | null>;
@@ -24,7 +22,6 @@ export interface UseOverlaySyncOptions {
   hotkeyWindowRect: Ref<{ x: number; y: number; w: number; h: number }>;
   scaleWindowRect: Ref<{ x: number; y: number; w: number; h: number }>;
   isDockEffectivelyVisible: (grid: GridElement) => boolean;
-  overlayRefs: Map<string, OverlayRefHandle>;
 }
 
 const EDGE_EXCLUSION_BAND_PX = 48;
@@ -53,12 +50,8 @@ function addEdgeExclusionIfNear(
 
 /**
  * Synchronizes OS hit-test regions & Android systemGestureExclusionRects
- * and manages Android screenshot auto-composite status / overlay PNG capture.
  */
 export function useOverlaySync(options: UseOverlaySyncOptions) {
-  const screenshotPromptOpen = ref(false);
-  const screenshotPromptFile = ref('');
-  const androidScreenshotStatus = ref<AndroidScreenshotCompositeStatus | null>(null);
   let syncHitRegionsRaf = 0;
 
   function scheduleSyncOverlayHitRegions() {
@@ -279,86 +272,9 @@ export function useOverlaySync(options: UseOverlaySyncOptions) {
     }
   }
 
-  function refreshAndroidScreenshotStatus() {
-    if (options.platform !== 'android-overlay') return;
-    try {
-      const raw = window.AndroidOverlay?.getScreenshotCompositeStatus?.();
-      if (raw) {
-        androidScreenshotStatus.value = JSON.parse(raw) as AndroidScreenshotCompositeStatus;
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  function handleToggleAndroidScreenshotComposite(enabled: boolean) {
-    window.AndroidOverlay?.setScreenshotCompositeEnabled?.(enabled);
-    refreshAndroidScreenshotStatus();
-  }
-
-  function handleRequestAndroidAllFiles() {
-    window.AndroidOverlay?.requestAllFilesPermission?.();
-  }
-
-  function handleRespondScreenshotPrompt(choice: 'enable' | 'dismiss' | 'later') {
-    screenshotPromptOpen.value = false;
-    window.AndroidOverlay?.respondScreenshotPrompt?.(choice);
-    refreshAndroidScreenshotStatus();
-  }
-
-  function captureAllVisibleGridsOverlayPng(): { active: boolean; dataUrl: string } {
-    if (options.backdropMode.value !== 'overlay') {
-      return { active: false, dataUrl: '' };
-    }
-    const visGrids = options.visibleElementsStable.value
-      .filter((e): e is GridElement => e.kind === 'grid')
-      .sort((a, b) => a.zIndex - b.zIndex);
-    if (visGrids.length === 0) {
-      return { active: false, dataUrl: '' };
-    }
-    if (visGrids.length === 1) {
-      return {
-        active: true,
-        dataUrl: options.overlayRefs.get(visGrids[0].id)?.captureOverlayPng() ?? '',
-      };
-    }
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(1, Math.round((window.innerWidth || 1) * dpr));
-    const h = Math.max(1, Math.round((window.innerHeight || 1) * dpr));
-    const composite = document.createElement('canvas');
-    composite.width = w;
-    composite.height = h;
-    const ctx = composite.getContext('2d');
-    if (!ctx) {
-      return {
-        active: true,
-        dataUrl: options.overlayRefs.get(visGrids[0].id)?.captureOverlayPng() ?? '',
-      };
-    }
-    for (const g of visGrids) {
-      const glCanvas = options.overlayRefs.get(g.id)?.renderFrameNow();
-      if (glCanvas && glCanvas.width > 0 && glCanvas.height > 0) {
-        ctx.drawImage(glCanvas, 0, 0, w, h);
-      }
-    }
-    try {
-      return { active: true, dataUrl: composite.toDataURL('image/png') };
-    } catch {
-      return { active: true, dataUrl: '' };
-    }
-  }
-
   return {
-    screenshotPromptOpen,
-    screenshotPromptFile,
-    androidScreenshotStatus,
     scheduleSyncOverlayHitRegions,
     cancelSyncOverlayHitRegions,
     syncOverlayHitRegions,
-    refreshAndroidScreenshotStatus,
-    handleToggleAndroidScreenshotComposite,
-    handleRequestAndroidAllFiles,
-    handleRespondScreenshotPrompt,
-    captureAllVisibleGridsOverlayPng,
   };
 }

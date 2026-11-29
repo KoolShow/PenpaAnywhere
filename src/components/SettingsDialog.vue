@@ -10,7 +10,6 @@ import {
   openExternalLink,
   setAndroidKeyboardFocusable,
   supportsOverlaySwitch,
-  type AndroidScreenshotCompositeStatus,
   type RuntimePlatform,
 } from '../core/platform';
 import {
@@ -49,7 +48,6 @@ const props = defineProps<{
   showUnavailableOptions: boolean;
   highlightKey?: 'overlayFullCanvas' | null;
   highlightTick?: number;
-  androidScreenshotStatus?: AndroidScreenshotCompositeStatus | null;
 }>();
 
 const emit = defineEmits<{
@@ -64,8 +62,6 @@ const emit = defineEmits<{
   (e: 'unavailable-click', key: UnavailableReasonKey): void;
   (e: 'open-hotkeys'): void;
   (e: 'open-global-scale'): void;
-  (e: 'toggle-android-screenshot-composite', enabled: boolean): void;
-  (e: 'request-android-all-files'): void;
 }>();
 
 function formatPercent(v: number): string {
@@ -76,10 +72,6 @@ const canOverlayMode = computed(() => supportsOverlaySwitch(props.platform));
 const showDynamicColorRow = computed(() => dynamicColorSupported.value || props.showUnavailableOptions);
 const showHueRow = computed(() => !dynamicColorEnabled.value || !dynamicColorSupported.value);
 const showOverlayFullCanvasRow = computed(() => canOverlayMode.value || props.showUnavailableOptions);
-const showAndroidShotSection = computed(
-  () => props.platform === 'android-overlay' || props.showUnavailableOptions,
-);
-
 const themeModeOptions = computed<Array<{ value: ThemeMode; label: string }>>(() => [
   { value: 'auto', label: messages.value.settings.themeAuto },
   { value: 'light', label: messages.value.settings.themeLight },
@@ -106,10 +98,6 @@ function handleOverlayFullCanvasToggle() {
     return;
   }
   emit('update:overlayFullCanvas', !props.overlayFullCanvas);
-}
-
-function handleAndroidShotUnavailable() {
-  emit('unavailable-click', 'androidShotUnavailable');
 }
 
 function handleOpenExternal(url: string) {
@@ -525,91 +513,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- Android Compatibility Section: Auto-Composite Overlay onto System Screenshots -->
-          <div
-            class="ac-collapse ac-section-collapse"
-            :class="{ open: showAndroidShotSection }"
-            :inert="!showAndroidShotSection"
-          >
-            <div class="ac-collapse-inner">
-              <div class="ac-section-collapse-body">
-                <div class="ac-divider" />
-                <div class="ac-setting-section">
-                  <div class="ac-setting-row">
-                    <div>
-                      <div class="ac-setting-label">{{ messages.settings.androidShotLabel }}</div>
-                      <div class="ac-setting-desc">{{ messages.settings.androidShotDesc }}</div>
-                    </div>
-                    <button
-                      v-if="platform === 'android-overlay'"
-                      type="button"
-                      role="switch"
-                      class="ac-md3-switch"
-                      :aria-checked="!!androidScreenshotStatus?.enabled"
-                      :aria-label="messages.settings.androidShotLabel"
-                      :class="{ checked: !!androidScreenshotStatus?.enabled }"
-                      @click="emit('toggle-android-screenshot-composite', !androidScreenshotStatus?.enabled)"
-                    >
-                      <span class="ac-md3-switch-thumb">
-                        <MdIcon
-                          v-if="androidScreenshotStatus?.enabled"
-                          name="check"
-                          :size="14"
-                          class="ac-md3-switch-check"
-                        />
-                      </span>
-                    </button>
-                    <button
-                      v-else
-                      type="button"
-                      role="switch"
-                      class="ac-md3-switch unavailable"
-                      aria-checked="false"
-                      aria-disabled="true"
-                      :aria-label="messages.settings.androidShotLabel"
-                      @click="handleAndroidShotUnavailable"
-                    >
-                      <span class="ac-md3-switch-thumb" />
-                    </button>
-                  </div>
-                  <div
-                    class="ac-collapse"
-                    :class="{ open: platform === 'android-overlay' && !!androidScreenshotStatus }"
-                    :inert="!(platform === 'android-overlay' && !!androidScreenshotStatus)"
-                  >
-                    <div class="ac-collapse-inner">
-                      <div v-if="androidScreenshotStatus" class="ac-setting-actions">
-                        <span class="ac-setting-desc">
-                          <template v-if="androidScreenshotStatus.enabled">
-                            {{
-                              androidScreenshotStatus.hasWritePermission
-                                ? messages.settings.androidPermGranted
-                                : messages.settings.androidPermMissing
-                            }}
-                          </template>
-                          <template v-else-if="!androidScreenshotStatus.hasReadPermission">
-                            {{ messages.settings.androidReadMissing }}
-                          </template>
-                          <template v-else>
-                            {{ messages.settings.androidReadReady }}
-                          </template>
-                        </span>
-                        <button
-                          v-if="androidScreenshotStatus.enabled && !androidScreenshotStatus.hasWritePermission"
-                          type="button"
-                          class="ac-btn action tonal"
-                          @click="emit('request-android-all-files')"
-                        >
-                          {{ messages.settings.grantPermission }}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
           <div class="ac-divider" />
 
           <!-- Section 2: Custom CSS Injection into Penpa+ -->
@@ -833,25 +736,6 @@ onBeforeUnmount(() => {
 
 .ac-collapse.open > .ac-collapse-pad-bottom {
   padding-bottom: 10px;
-}
-
-/* Collapse section inside .ac-settings-body (gap: 14px) without leaving extra gap when closed */
-.ac-section-collapse {
-  margin-top: -14px;
-  transition:
-    grid-template-rows 0.24s cubic-bezier(0.2, 0, 0, 1),
-    opacity 0.18s cubic-bezier(0.2, 0, 0, 1),
-    margin-top 0.24s cubic-bezier(0.2, 0, 0, 1);
-}
-
-.ac-section-collapse.open {
-  margin-top: 0;
-}
-
-.ac-section-collapse-body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
 }
 
 .ac-setting-row {

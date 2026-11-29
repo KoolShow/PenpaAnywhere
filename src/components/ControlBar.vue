@@ -16,7 +16,6 @@ export type UnavailableReasonKey =
   | 'overlayWeb'
   | 'screenUnsupported'
   | 'clickThroughUnavailable'
-  | 'androidShotUnavailable'
   | 'dynamicColorUnavailable'
   | 'penpaCloneUnsupported';
 

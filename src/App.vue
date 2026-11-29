@@ -45,7 +45,6 @@ import {
   switchAndroidToImageActivity,
   switchAndroidToOverlayService,
   toggleOsDevtools,
-  type AndroidScreenshotCompositeStatus,
 } from './core/platform';
 import {
   STORAGE_ERROR_EVENT,
@@ -59,7 +58,7 @@ import {
   type StorageErrorKind,
 } from './core/storage';
 import { trapModalTabKey, useModalFocus } from './core/modalFocus';
-import { useCanvasScene, type DockRefHandle, type OverlayRefHandle } from './composables/useCanvasScene';
+import { useCanvasScene, type DockRefHandle } from './composables/useCanvasScene';
 import { useViewportNavigation } from './composables/useViewportNavigation';
 import { useMediaImport } from './composables/useMediaImport';
 import { useOverlaySync } from './composables/useOverlaySync';
@@ -138,7 +137,6 @@ const unavailableReasonKey = ref<UnavailableReasonKey | null>(null);
 const imagePreview = ref<{ dataUrl: string; filename: string; mimeType: string } | null>(null);
 const unavailableCardEl = ref<HTMLElement | null>(null);
 const previewCardEl = ref<HTMLElement | null>(null);
-const screenshotPromptCardEl = ref<HTMLElement | null>(null);
 const highlightSettingKey = ref<'overlayFullCanvas' | null>(null);
 const highlightSettingTick = ref(0);
 
@@ -228,7 +226,6 @@ const overlaySync = useOverlaySync({
   backdropMode,
   isAnyModalOpen: modalDialogOpen,
   gridElements: scene.gridElements,
-  visibleElementsStable: scene.visibleElementsStable,
   sortedVisibleElements: scene.sortedVisibleElements,
   singleSelectedTarget: scene.singleSelectedTarget,
   hoveredToolbarTarget: scene.hoveredToolbarTarget,
@@ -242,7 +239,6 @@ const overlaySync = useOverlaySync({
   hotkeyWindowRect,
   scaleWindowRect,
   isDockEffectivelyVisible: scene.isDockEffectivelyVisible,
-  overlayRefs: scene.overlayRefs,
 });
 
 syncOverlayHitRegionsFn = overlaySync.syncOverlayHitRegions;
@@ -251,7 +247,6 @@ const isAnyModalOpen = computed(
   () =>
     settingsOpen.value ||
     mediaImport.screenPickerOpen.value ||
-    overlaySync.screenshotPromptOpen.value ||
     !!imagePreview.value ||
     !!unavailableReasonKey.value,
 );
@@ -266,7 +261,6 @@ watch(
 
 useModalFocus(() => !!unavailableReasonKey.value, unavailableCardEl);
 useModalFocus(() => !!imagePreview.value, previewCardEl);
-useModalFocus(() => overlaySync.screenshotPromptOpen.value, screenshotPromptCardEl);
 
 watch(
   alwaysOnTop,
@@ -371,17 +365,12 @@ watch(
   { deep: true },
 );
 
-watch(settingsOpen, (open) => {
-  if (open) overlaySync.refreshAndroidScreenshotStatus();
-});
-
 watch(
   [
     backdropMode,
     overlayFullCanvas,
     settingsOpen,
     mediaImport.screenPickerOpen,
-    overlaySync.screenshotPromptOpen,
     imagePreview,
     unavailableReasonKey,
     layersVisible,
@@ -470,8 +459,6 @@ const unavailableDialogInfo = computed<{ title: string; body: string } | null>((
       return { title: u.screenUnsupportedTitle, body: u.screenUnsupportedBody };
     case 'clickThroughUnavailable':
       return { title: u.clickThroughUnavailableTitle, body: u.clickThroughUnavailableBody };
-    case 'androidShotUnavailable':
-      return { title: u.androidShotUnavailableTitle, body: u.androidShotUnavailableBody };
     case 'dynamicColorUnavailable':
       return { title: u.dynamicColorUnavailableTitle, body: u.dynamicColorUnavailableBody };
     case 'penpaCloneUnsupported':
@@ -542,11 +529,6 @@ function onWindowKey(type: 'keydown' | 'keyup', e: KeyboardEvent) {
   }
 
   if (type === 'keydown' && e.code === 'Escape') {
-    if (overlaySync.screenshotPromptOpen.value) {
-      e.preventDefault();
-      overlaySync.handleRespondScreenshotPrompt('later');
-      return;
-    }
     if (imagePreview.value) {
       e.preventDefault();
       imagePreview.value = null;
@@ -765,14 +747,6 @@ onMounted(async () => {
   window.__PENPAANYWHERE_ON_CLICK_THROUGH__ = scene.applyAndroidClickThroughCallback;
   window.__PENPAANYWHERE_FLUSH_STORAGE__ = flushAllStateNow;
   window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__ = flushAllStateNowAsync;
-  window.__PENPAANYWHERE_CAPTURE_OVERLAY__ = overlaySync.captureAllVisibleGridsOverlayPng;
-  window.__PENPAANYWHERE_ON_SCREENSHOT_PROMPT__ = (fileName: string) => {
-    overlaySync.screenshotPromptFile.value = fileName || '';
-    overlaySync.screenshotPromptOpen.value = true;
-  };
-  window.__PENPAANYWHERE_ON_SCREENSHOT_STATUS__ = (status: AndroidScreenshotCompositeStatus) => {
-    overlaySync.androidScreenshotStatus.value = status;
-  };
   window.__PENPAANYWHERE_ON_UNAVAILABLE__ = (key: string) => {
     if (key === 'penpaCloneUnsupported') {
       handleUnavailableClick(key);
@@ -843,7 +817,6 @@ onMounted(async () => {
     await overlaySync.syncOverlayHitRegions();
   }
   if (platform === 'android-overlay') {
-    overlaySync.refreshAndroidScreenshotStatus();
     requestAnimationFrame(() => overlaySync.syncOverlayHitRegions());
   }
 });
@@ -861,9 +834,6 @@ onBeforeUnmount(() => {
   delete window.__PENPAANYWHERE_ON_CLICK_THROUGH__;
   delete window.__PENPAANYWHERE_FLUSH_STORAGE__;
   delete window.__PENPAANYWHERE_FLUSH_ALL_ASYNC__;
-  delete window.__PENPAANYWHERE_CAPTURE_OVERLAY__;
-  delete window.__PENPAANYWHERE_ON_SCREENSHOT_PROMPT__;
-  delete window.__PENPAANYWHERE_ON_SCREENSHOT_STATUS__;
   delete window.__PENPAANYWHERE_ON_UNAVAILABLE__;
   delete window.__PENPAANYWHERE_IS_DEBUG__;
   delete window.__PENPAANYWHERE_TOGGLE_DEVTOOLS__;
@@ -944,7 +914,6 @@ const fileInputRef = mediaImport.fileInputEl;
       <template v-for="el in scene.visibleElementsStable.value" :key="el.id">
         <PerspectiveOverlay
           v-if="el.kind === 'grid'"
-          :ref="(inst) => scene.setOverlayRef(el.id, inst as unknown as OverlayRefHandle | null)"
           :element="el"
           :bridge="scene.gridBridges.value.get(el.id) ?? null"
           :has-dom-backdrop="hasDomBackdrop"
@@ -1124,12 +1093,9 @@ const fileInputRef = mediaImport.fileInputEl;
       :platform="platform"
       :highlight-key="highlightSettingKey"
       :highlight-tick="highlightSettingTick"
-      :android-screenshot-status="overlaySync.androidScreenshotStatus.value"
       @unavailable-click="handleUnavailableClick"
       @open-hotkeys="settingsOpen = false; hotkeyWindowOpen = true"
       @open-global-scale="settingsOpen = false; scaleWindowOpen = true"
-      @toggle-android-screenshot-composite="overlaySync.handleToggleAndroidScreenshotComposite"
-      @request-android-all-files="overlaySync.handleRequestAndroidAllFiles"
     />
 
     <!-- Unavailable Option Explanation Dialog -->
@@ -1193,39 +1159,6 @@ const fileInputRef = mediaImport.fileInputEl;
       {{ toastMessage }}
     </div>
 
-    <!-- First-time Android Screenshot Auto-Composite Prompt -->
-    <div
-      v-if="overlaySync.screenshotPromptOpen.value"
-      class="ac-prompt-backdrop"
-      @pointerdown.self="overlaySync.handleRespondScreenshotPrompt('later')"
-    >
-      <section
-        ref="screenshotPromptCardEl"
-        class="ac-prompt-card"
-        role="dialog"
-        aria-modal="true"
-        tabindex="-1"
-        :aria-label="messages.screenshotPrompt.ariaLabel"
-        @keydown="trapModalTabKey($event, screenshotPromptCardEl)"
-      >
-        <div class="ac-prompt-title">{{ messages.screenshotPrompt.title }}</div>
-        <p class="ac-prompt-body">{{ messages.screenshotPrompt.body }}</p>
-        <div v-if="overlaySync.screenshotPromptFile.value" class="ac-prompt-file">
-          {{ overlaySync.screenshotPromptFile.value }}
-        </div>
-        <div class="ac-prompt-actions">
-          <button type="button" class="ac-btn" @click="overlaySync.handleRespondScreenshotPrompt('dismiss')">
-            {{ messages.screenshotPrompt.dismiss }}
-          </button>
-          <button type="button" class="ac-btn" @click="overlaySync.handleRespondScreenshotPrompt('later')">
-            {{ messages.screenshotPrompt.later }}
-          </button>
-          <button type="button" class="ac-btn active" @click="overlaySync.handleRespondScreenshotPrompt('enable')">
-            {{ messages.screenshotPrompt.enable }}
-          </button>
-        </div>
-      </section>
-    </div>
   </main>
 </template>
 

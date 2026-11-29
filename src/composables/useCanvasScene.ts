@@ -68,11 +68,6 @@ const VALID_BLEND_MODES: ReadonlySet<BlendRenderMode> = new Set([
   'alpha-minrgb-inv',
 ]);
 
-export interface OverlayRefHandle {
-  renderFrameNow(): HTMLCanvasElement | null;
-  captureOverlayPng(): string | null;
-}
-
 export interface DockRefHandle {
   restoreForWorkspace(): void;
 }
@@ -266,7 +261,6 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
   const itemsHydrated = ref(false);
   const groupsHydrated = ref(false);
 
-  const overlayRefs = new Map<string, OverlayRefHandle>();
   const dockRefs = new Map<string, DockRefHandle>();
   const gridBridges = ref<Map<string, PenpaIframeBridge>>(new Map());
   const gridBoundsMap = ref<Map<string, GridBoundsNormalized>>(new Map());
@@ -540,11 +534,6 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
   function isElementVisuallySelected(elId: string): boolean {
     const targetId = fullCanvasEnabled.value ? resolveTargetId(elId) : elId;
     return selectedTargetIds.value.includes(targetId);
-  }
-
-  function setOverlayRef(gridId: string, inst: OverlayRefHandle | null) {
-    if (inst) overlayRefs.set(gridId, inst);
-    else overlayRefs.delete(gridId);
   }
 
   function setDockRef(gridId: string, inst: DockRefHandle | null) {
@@ -1346,7 +1335,6 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
 
   function disposeGridResources(gridId: string) {
     gridBridges.value.get(gridId)?.suppressDraftSave?.();
-    overlayRefs.delete(gridId);
     dockRefs.delete(gridId);
     if (gridBridges.value.has(gridId)) {
       const next = new Map(gridBridges.value);
@@ -1853,7 +1841,6 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
     lastActiveGridId,
     itemsHydrated,
     groupsHydrated,
-    overlayRefs,
     dockRefs,
     gridBridges,
     gridBoundsMap,
@@ -1888,7 +1875,6 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
     getGroupForElement,
     resolveTargetId,
     isElementVisuallySelected,
-    setOverlayRef,
     setDockRef,
     setGridBridge,
     setGridBounds,

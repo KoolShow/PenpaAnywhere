@@ -542,67 +542,6 @@ onBeforeUnmount(() => {
   }
 });
 
-function renderFrameNow(): HTMLCanvasElement | null {
-  if (!glCanvasEl.value || !slotRegistered) return null;
-  handleResize();
-  const bridge = props.bridge;
-  if (bridge && bridge.isReady()) {
-    const srcCanvas = bridge.getCanvas();
-    if (srcCanvas) {
-      try {
-        sharedWebglCompositor.uploadSlotSourceIfNeeded(
-          compositorSlotId,
-          srcCanvas,
-          bridge.getFrameVersion(),
-        );
-      } catch (err) {
-        glError.value = err instanceof Error ? err.message : String(err);
-      }
-    }
-  }
-  const invH = homographyState.value.invH;
-  if (!invH) {
-    sharedWebglCompositor.clearTargetCanvas(glCanvasEl.value);
-    return glCanvasEl.value;
-  }
-  const dpr = window.devicePixelRatio || 1;
-  try {
-    sharedWebglCompositor.renderSlotTo(
-      compositorSlotId,
-      glCanvasEl.value,
-      cachedCanvasRect.width,
-      cachedCanvasRect.height,
-      dpr,
-      {
-        invH,
-        mode: effectiveShaderMode.value,
-        opacity: props.element.opacity,
-        whiteThreshold: 0.99,
-        clipRect: webglClipRect.value,
-        outsideOpacity: isCropping.value ? 0.3 : 0.0,
-        enhanceOpacity: props.element.enhanceOpacity,
-      },
-    );
-  } catch (err) {
-    glError.value = err instanceof Error ? err.message : String(err);
-  }
-  return glCanvasEl.value;
-}
-
-function captureOverlayPng(): string | null {
-  const canvas = renderFrameNow();
-  if (!canvas) return null;
-  try {
-    return canvas.toDataURL('image/png');
-  } catch {
-    return null;
-  }
-}
-
-defineExpose({
-  renderFrameNow,
-  captureOverlayPng,
-});
 </script>
 
 <template>
