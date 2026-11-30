@@ -15,6 +15,7 @@ import { saveCanvasImageBlob } from '../core/canvasMediaDb';
 export interface UseMediaImportOptions {
   fullCanvasEnabled: Ref<boolean>;
   effectiveViewportTransform: Ref<WorldViewportTransform>;
+  getSpawnViewport?: () => { transform: WorldViewportTransform; width: number; height: number } | null;
   elements: Ref<WorldElement[]>;
   screenStreams: Ref<Map<string, MediaStream>>;
   nextZIndex: () => number;
@@ -118,6 +119,7 @@ export function useMediaImport(options: UseMediaImportOptions) {
 
   async function addImageBlob(blob: Blob, label = '') {
     const id = generateCanvasItemId('img');
+    const spawn = options.getSpawnViewport?.();
     const src = URL.createObjectURL(blob);
     let dims: { w: number; h: number };
     try {
@@ -132,9 +134,9 @@ export function useMediaImport(options: UseMediaImportOptions) {
     const rect = computeInitialItemWorldRect(
       naturalW,
       naturalH,
-      options.effectiveViewportTransform.value,
-      window.innerWidth || 1280,
-      window.innerHeight || 800,
+      spawn?.transform ?? options.effectiveViewportTransform.value,
+      spawn?.width ?? (window.innerWidth || 1280),
+      spawn?.height ?? (window.innerHeight || 800),
       safe.top,
       safe.right,
       safe.bottom,
@@ -221,14 +223,17 @@ export function useMediaImport(options: UseMediaImportOptions) {
     options.onImageSaveFailed();
   }
 
-  function onFileSelected(e: Event) {
-    const input = e.target as HTMLInputElement;
-    const files = Array.from(input.files ?? []);
+  function importImageFiles(files: Iterable<File>) {
     for (const file of files) {
       if (file.type.startsWith('image/') || !file.type) {
         void addImageBlob(file, file.name);
       }
     }
+  }
+
+  function onFileSelected(e: Event) {
+    const input = e.target as HTMLInputElement;
+    importImageFiles(Array.from(input.files ?? []));
     input.value = '';
   }
 
@@ -333,6 +338,53 @@ export function useMediaImport(options: UseMediaImportOptions) {
     options.updateElement(id, { naturalW: w, naturalH: h });
   }
 
+  async function attachScreenStream(stream: MediaStream) {
+    const spawn = options.getSpawnViewport?.();
+    const id = generateCanvasItemId('scr');
+    const track = stream.getVideoTracks()[0];
+    const { w: naturalW, h: naturalH } = await probeVideoStreamDimensions(stream, track);
+    const safe = safeAreaInsets.value;
+    const rect = computeInitialItemWorldRect(
+      naturalW,
+      naturalH,
+      spawn?.transform ?? options.effectiveViewportTransform.value,
+      spawn?.width ?? (window.innerWidth || 1280),
+      spawn?.height ?? (window.innerHeight || 800),
+      safe.top,
+      safe.right,
+      safe.bottom,
+      safe.left,
+      options.elements.value.length - 1,
+    );
+
+    const nextStreams = new Map(options.screenStreams.value);
+    nextStreams.set(id, stream);
+    options.screenStreams.value = nextStreams;
+
+    const item: ScreenElement = {
+      id,
+      kind: 'screen',
+      worldId: ROOT_WORLD_ID,
+      label: track?.label || '',
+      streamId: id,
+      corners: rectToQuad(rect),
+      quadMode: 'rect',
+      naturalW,
+      naturalH,
+      crop: createDefaultCrop(),
+      zIndex: options.nextZIndex(),
+      visible: true,
+      locked: false,
+      passThrough: false,
+    };
+    options.elements.value = [...options.elements.value, item];
+    options.selectElement(id);
+
+    track?.addEventListener('ended', () => {
+      options.removeElement(id);
+    });
+  }
+
   async function addScreenProjection() {
     if (!navigator.mediaDevices?.getDisplayMedia) return;
     try {
@@ -342,49 +394,7 @@ export function useMediaImport(options: UseMediaImportOptions) {
         video: { frameRate: { ideal: 30, max: 60 } },
         audio: false,
       });
-      const id = generateCanvasItemId('scr');
-      const track = stream.getVideoTracks()[0];
-      const { w: naturalW, h: naturalH } = await probeVideoStreamDimensions(stream, track);
-      const safe = safeAreaInsets.value;
-      const rect = computeInitialItemWorldRect(
-        naturalW,
-        naturalH,
-        options.effectiveViewportTransform.value,
-        window.innerWidth || 1280,
-        window.innerHeight || 800,
-        safe.top,
-        safe.right,
-        safe.bottom,
-        safe.left,
-        options.elements.value.length - 1,
-      );
-
-      const nextStreams = new Map(options.screenStreams.value);
-      nextStreams.set(id, stream);
-      options.screenStreams.value = nextStreams;
-
-      const item: ScreenElement = {
-        id,
-        kind: 'screen',
-        worldId: ROOT_WORLD_ID,
-        label: track?.label || '',
-        streamId: id,
-        corners: rectToQuad(rect),
-        quadMode: 'rect',
-        naturalW,
-        naturalH,
-        crop: createDefaultCrop(),
-        zIndex: options.nextZIndex(),
-        visible: true,
-        locked: false,
-        passThrough: false,
-      };
-      options.elements.value = [...options.elements.value, item];
-      options.selectElement(id);
-
-      track?.addEventListener('ended', () => {
-        options.removeElement(id);
-      });
+      await attachScreenStream(stream);
     } catch {
       // User cancelled capture dialog
     } finally {
@@ -406,12 +416,14 @@ export function useMediaImport(options: UseMediaImportOptions) {
     triggerImagePicker,
     addImageBlob,
     addImageDataUrl,
+    importImageFiles,
     onFileSelected,
     handleDropTransfer,
     onDrop,
     onDragOver,
     onPaste,
     handleMediaNaturalSizeChange,
+    attachScreenStream,
     addScreenProjection,
     stopAllScreenStreams,
   };

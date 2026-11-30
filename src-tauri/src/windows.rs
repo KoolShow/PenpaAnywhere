@@ -663,9 +663,20 @@ pub fn update_hit_regions(
 }
 
 #[tauri::command]
-pub fn set_drag_active(state: State<'_, AppOverlayState>, active: bool) -> Result<(), String> {
-    let mut guard = lock_hit_state(&state.0)?;
-    guard.drag_active = active;
+pub fn set_drag_active(
+    app: AppHandle,
+    state: State<'_, AppOverlayState>,
+    active: bool,
+) -> Result<(), String> {
+    {
+        let mut guard = lock_hit_state(&state.0)?;
+        guard.drag_active = active;
+    }
+    if active {
+        if let Some((cx, cy)) = read_cursor_desktop_pos() {
+            let _ = app.emit_to("main", "overlay-global-cursor", (cx, cy));
+        }
+    }
     Ok(())
 }
 

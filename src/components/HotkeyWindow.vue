@@ -30,25 +30,32 @@ const panelEl = ref<HTMLElement | null>(null);
 const recording = ref(false);
 const collapsed = ref(props.initialState?.collapsed ?? false);
 
-const saved = props.initialState;
-const hasSavedPos =
-  typeof saved?.xRatio === 'number' &&
-  Number.isFinite(saved.xRatio) &&
-  typeof saved?.yRatio === 'number' &&
-  Number.isFinite(saved.yRatio);
+function extractSavedRatio(
+  st: PersistedHotkeyWindowState | undefined,
+): { xRatio: number; yRatio: number } | null {
+  if (
+    typeof st?.xRatio === 'number' &&
+    Number.isFinite(st.xRatio) &&
+    typeof st?.yRatio === 'number' &&
+    Number.isFinite(st.yRatio)
+  ) {
+    return { xRatio: st.xRatio, yRatio: st.yRatio };
+  }
+  return null;
+}
 
-let userPositioned = hasSavedPos;
-let appliedSavedRatio = hasSavedPos && window.innerWidth > 1 && window.innerHeight > 1;
+let savedRatio = extractSavedRatio(props.initialState);
+let userPositioned = savedRatio !== null;
 
 const initSafe = safeAreaInsets.value;
 const pos = ref({
   x:
-    appliedSavedRatio && typeof saved?.xRatio === 'number'
-      ? Math.round(saved.xRatio * window.innerWidth)
+    savedRatio && window.innerWidth > 1
+      ? Math.round(savedRatio.xRatio * window.innerWidth)
       : initSafe.left + 24,
   y:
-    appliedSavedRatio && typeof saved?.yRatio === 'number'
-      ? Math.round(saved.yRatio * window.innerHeight)
+    savedRatio && window.innerHeight > 1
+      ? Math.round(savedRatio.yRatio * window.innerHeight)
       : initSafe.top + 84,
 });
 
@@ -78,9 +85,13 @@ function persistState() {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   if (vw <= 1 || vh <= 1) return;
-  emit('state-change', {
+  savedRatio = {
     xRatio: pos.value.x / vw,
     yRatio: pos.value.y / vh,
+  };
+  emit('state-change', {
+    xRatio: savedRatio.xRatio,
+    yRatio: savedRatio.yRatio,
     collapsed: collapsed.value,
   });
 }
@@ -89,18 +100,12 @@ function clampPosition() {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   if (vw <= 1 || vh <= 1) return;
-  if (hasSavedPos && !appliedSavedRatio) {
-    appliedSavedRatio = true;
-    if (typeof saved?.xRatio === 'number' && Number.isFinite(saved.xRatio)) {
-      pos.value.x = Math.round(saved.xRatio * vw);
-    }
-    if (typeof saved?.yRatio === 'number' && Number.isFinite(saved.yRatio)) {
-      pos.value.y = Math.round(saved.yRatio * vh);
-    }
-  }
   const safe = safeAreaInsets.value;
   const { w, h } = getPanelBounds();
-  if (!userPositioned) {
+  if (savedRatio) {
+    pos.value.x = Math.round(savedRatio.xRatio * vw);
+    pos.value.y = Math.round(savedRatio.yRatio * vh);
+  } else if (!userPositioned) {
     pos.value.x = Math.max(safe.left + 8, Math.round(vw - safe.right - w - 24));
     pos.value.y = safe.top + 76;
   }

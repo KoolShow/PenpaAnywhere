@@ -212,6 +212,7 @@ export function loadPersistedState(): PersistedAppState {
 }
 
 export function flushPersistedStateNow(): void {
+  if (getOpenerSharedHost()) return;
   if (saveTimer) {
     window.clearTimeout(saveTimer);
     saveTimer = 0;

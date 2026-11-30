@@ -50,9 +50,26 @@ export interface SharedMultiMonitorHost {
   invokeCommand<T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
   subscribeOverlayCursor(label: string, fn: (x: number, y: number) => void): () => void;
   subscribeSafeArea(label: string, fn: (insets: SafeAreaInsets) => void): () => void;
+  subscribeSurfaceDragEnded(label: string, fn: () => void): () => void;
   notifyChildFocus(label: string): void;
   notifyChildBlur(label: string): void;
-  forwardDrop(dt: DataTransfer | null): boolean;
+  forwardDrop(dt: DataTransfer | null, monitorId?: string): boolean;
+  importImageFiles(files: File[], monitorId?: string): void;
+  addScreenStream(stream: MediaStream, monitorId?: string): Promise<void>;
+  getScreenStream(streamId: string): MediaStream | null;
+  dispatchKeyToActiveBridge(
+    type: 'keydown' | 'keyup',
+    init: {
+      key: string;
+      code: string;
+      keyCode: number;
+      ctrlKey: boolean;
+      shiftKey: boolean;
+      altKey: boolean;
+      metaKey: boolean;
+      repeat: boolean;
+    },
+  ): void;
 }
 
 declare global {

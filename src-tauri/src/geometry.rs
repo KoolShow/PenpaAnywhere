@@ -260,7 +260,7 @@ pub fn emit_safe_area_insets(
     monitor_hint: Option<&MonitorDescriptor>,
 ) {
     let insets = read_window_safe_area_insets(window, is_overlay, monitor_hint);
-    let _ = window.emit("safe-area-insets-changed", insets);
+    let _ = window.emit_to(window.label(), "safe-area-insets-changed", insets);
     if window.label() != "main" {
         let _ = window.emit_to(
             "main",

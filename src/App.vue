@@ -204,7 +204,10 @@ const viewportNav = useViewportNavigation({
   isAnyModalOpen: modalDialogOpen,
 });
 
+let pendingSpawnMonitorId: string | null = null;
 let getMultiMonitorTransform = () => null as ReturnType<typeof multiMonitor.mainViewportTransform.value extends infer T ? () => T : never>;
+let getMultiMonitorSpawnViewport = (_monitorId?: string | null) =>
+  null as { transform: ReturnType<typeof viewportNav.effectiveViewportTransform.value extends infer T ? () => T : never>; width: number; height: number } | null;
 const effectiveViewportTransform = computed(
   () => getMultiMonitorTransform() ?? viewportNav.effectiveViewportTransform.value,
 );
@@ -214,6 +217,7 @@ const scene = useCanvasScene({
   backdropMode,
   fullCanvasEnabled,
   effectiveViewportTransform,
+  getSpawnViewport: () => getMultiMonitorSpawnViewport(pendingSpawnMonitorId),
   isBlockingUiAt,
   isAnyOverlayModalOpen: modalDialogOpen,
   barRect,
@@ -233,6 +237,7 @@ let syncOverlayHitRegionsFn: () => Promise<void> = async () => {};
 const mediaImport = useMediaImport({
   fullCanvasEnabled,
   effectiveViewportTransform,
+  getSpawnViewport: () => getMultiMonitorSpawnViewport(pendingSpawnMonitorId),
   elements: scene.elements,
   screenStreams: scene.screenStreams,
   nextZIndex: scene.nextZIndex,
@@ -258,10 +263,73 @@ function getMemberElementsForTarget(targetId: string): WorldElement[] {
   return el ? [el] : [];
 }
 
+function collectMovingElements(leafId: string): WorldElement[] {
+  const out: WorldElement[] = [];
+  const seen = new Set<string>();
+  const addTarget = (t: SelectableTarget) => {
+    if (t.locked) return;
+    if (t.kind === 'group') {
+      for (const m of t.members) {
+        if (!m.locked && !seen.has(m.id)) {
+          seen.add(m.id);
+          out.push(m);
+        }
+      }
+    } else if (!seen.has(t.id)) {
+      seen.add(t.id);
+      out.push(t);
+    }
+  };
+  if (scene.selectedTargetIds.value.length >= 2 && scene.isElementVisuallySelected(leafId)) {
+    for (const target of scene.selectedTargets.value) {
+      addTarget(target);
+    }
+  } else {
+    const target =
+      scene.activeLayerTargets.value.find(
+        (t) => t.id === leafId || (t.kind === 'group' && t.members.some((m) => m.id === leafId)),
+      ) ?? null;
+    if (target) addTarget(target);
+  }
+  return out;
+}
+
+function handleUnifiedMoveStart(leafId: string) {
+  const moving = collectMovingElements(leafId);
+  activeDraggingElementIds.value = new Set(moving.map((m) => m.id));
+  if (multiMonitor.multiMonitorOverlayActive.value) {
+    multiMonitor.startCrossMonitorMove(moving);
+    multiMonitor.scheduleWorldStateBroadcast();
+  } else {
+    scene.handleMoveStart(leafId);
+  }
+}
+
+function handleUnifiedTranslateBy(leafId: string, dxWorld: number, dyWorld: number) {
+  if (multiMonitor.multiMonitorOverlayActive.value) {
+    // Driven authoritatively by OS desktop cursor (`overlay-global-cursor`) across monitors & DPIs.
+    return;
+  }
+  scene.handleTranslateBy(leafId, dxWorld, dyWorld);
+}
+
+function handleUnifiedMoveEnd() {
+  activeDraggingElementIds.value = new Set();
+  if (multiMonitor.multiMonitorOverlayActive.value) {
+    multiMonitor.endCrossMonitorMove();
+  } else {
+    scene.handleMoveEnd();
+  }
+}
+
 let snapshotVersion = 0;
 
 function buildWorldStateSnapshot(): WorldStateSnapshot {
   snapshotVersion += 1;
+  const gridBoundsById: WorldStateSnapshot['gridBoundsById'] = {};
+  for (const [gid, bounds] of scene.gridBoundsMap.value.entries()) {
+    gridBoundsById[gid] = bounds;
+  }
   return {
     version: snapshotVersion,
     coordMode: multiMonitor.elementsInDesktopCoords.value ? 'desktop' : 'dip',
@@ -273,19 +341,31 @@ function buildWorldStateSnapshot(): WorldStateSnapshot {
     workspaceMode: backdropMode.value,
     overlayFullCanvas: overlayFullCanvas.value,
     alwaysOnTop: alwaysOnTop.value,
-    elements: scene.elements.value
-      .filter((el): el is Exclude<WorldElement, { kind: 'screen' }> => el.kind !== 'screen')
-      .map((el) => ({
-        ...el,
-        corners: cloneQuad(el.corners),
-      })),
+    elements: scene.elements.value.map((el) => ({
+      ...el,
+      corners: cloneQuad(el.corners),
+    })),
     groups: scene.groups.value.map((g) => ({ ...g, memberIds: [...g.memberIds] })),
     selectedTargetIds: [...scene.selectedTargetIds.value],
     focusedDockId: scene.focusedDockId.value,
-    activeCropTargetId: scene.cropDraft.value?.elementId ?? null,
+    cropDraft: scene.cropDraft.value
+      ? {
+          elementId: scene.cropDraft.value.elementId,
+          fullRect: { ...scene.cropDraft.value.fullRect },
+          crop: { ...scene.cropDraft.value.crop },
+          croppedRect: { ...scene.cropDraft.value.croppedRect },
+        }
+      : null,
     hoveredLockedId: scene.hoveredLockedId.value,
+    toolbarHiddenTargetIds: Array.from(scene.toolbarHiddenTargetIds.value),
     activeDraggingElementIds: Array.from(activeDraggingElementIds.value),
+    layersVisible: layersVisible.value,
     globalScale: globalScale.value,
+    penpaScale: penpaScale.value,
+    penpaBlurOpacity: penpaBlurOpacity.value,
+    customCssEnabled: customCssEnabled.value,
+    customCss: customCss.value,
+    showUnavailableOptions: showUnavailableOptions.value,
     buttonDisplayMode: buttonDisplayMode.value,
     locale: currentLocale.value,
     themeMode: themeMode.value,
@@ -295,10 +375,18 @@ function buildWorldStateSnapshot(): WorldStateSnapshot {
     settingsOpen: settingsOpen.value,
     scaleWindowOpen: scaleWindowOpen.value,
     hotkeyWindowOpen: hotkeyWindowOpen.value,
+    hotkeyWindowState: hotkeyWindowState.value,
     simpleOverlayResetHotkey: simpleOverlayResetHotkey.value,
+    highlightSettingKey: highlightSettingKey.value,
     highlightSettingTick: highlightSettingTick.value,
     unavailableReasonKey: unavailableReasonKey.value,
+    defaultBarState: loadPersistedState().bar ?? null,
     barByMonitor: multiMonitor.barPositionsByMonitor.value,
+    gridDockStates: { ...scene.gridDockStates.value },
+    gridBoundsById,
+    linkedHighlightQuad: scene.linkedHighlightGridQuad.value
+      ? cloneQuad(scene.linkedHighlightGridQuad.value)
+      : null,
     attachedTargets: windowAttach.attachedTargets.value,
     hiddenAttachedTargetIds: Array.from(windowAttach.hiddenAttachedTargetIds.value),
     hostToast: toastMessage.value ? { message: toastMessage.value, key: toastKey.value } : null,
@@ -310,36 +398,46 @@ function handleWorldCommand(cmd: WorldCommand) {
     case 'select-target':
       scene.selectElement(cmd.targetId, Boolean(cmd.additive));
       break;
+    case 'focus-multi-member':
+      scene.focusMultiMember(cmd.targetId);
+      break;
     case 'clear-selection':
       scene.selectElement(null);
       break;
-    case 'drag-move-start': {
-      const members = getMemberElementsForTarget(cmd.targetId);
-      activeDraggingElementIds.value = new Set(members.map((m) => m.id));
-      multiMonitor.startCrossMonitorMove(cmd.targetId, cmd.startDesktop);
+    case 'move-start':
+      handleUnifiedMoveStart(cmd.leafId);
       break;
-    }
-    case 'drag-move-end':
-      activeDraggingElementIds.value = new Set();
-      multiMonitor.endCrossMonitorMove();
+    case 'translate-by':
+      handleUnifiedTranslateBy(cmd.leafId, cmd.dxWorld, cmd.dyWorld);
+      return;
+    case 'move-end':
+      handleUnifiedMoveEnd();
+      break;
+    case 'resize-start':
+      scene.handleResizeStart(cmd.targetId);
+      break;
+    case 'resize-end':
+      scene.handleResizeEnd();
+      overlaySync.scheduleSyncOverlayHitRegions();
       break;
     case 'update-corners':
-      scene.updateElementCorners(cmd.targetId, cmd.corners);
-      break;
+      scene.updateTarget(cmd.targetId, { corners: cmd.corners });
+      multiMonitor.emitGeometryDelta(scene.elements.value);
+      return;
     case 'commit-corners':
       overlaySync.scheduleSyncOverlayHitRegions();
       break;
     case 'start-crop':
       scene.startCropMode(cmd.targetId);
       break;
-    case 'finish-crop':
+    case 'update-crop-draft':
+      scene.updateCropDraft(cmd.draft);
+      break;
+    case 'commit-crop':
       scene.commitCropDraft();
       break;
-    case 'update-crop':
-      scene.updateElement(cmd.targetId, { crop: cmd.crop });
-      break;
-    case 'reset-crop':
-      scene.updateElement(cmd.targetId, { crop: { top: 0, right: 0, bottom: 0, left: 0 } });
+    case 'cancel-crop':
+      scene.cancelCropDraft();
       break;
     case 'lock-targets':
       scene.lockTargets(cmd.targetIds);
@@ -348,16 +446,13 @@ function handleWorldCommand(cmd: WorldCommand) {
       for (const id of cmd.targetIds) scene.handleUnlockElement(id);
       break;
     case 'toggle-visible':
-      scene.toggleTargetsVisible(cmd.targetIds, 'toolbar');
+      scene.toggleTargetsVisible(cmd.targetIds, cmd.source ?? 'toolbar');
       break;
     case 'toggle-passthrough':
       for (const id of cmd.targetIds) scene.toggleElementPassThrough(id);
       break;
-    case 'toggle-quad-mode':
-      for (const id of cmd.targetIds) {
-        const el = scene.elements.value.find((e) => e.id === id);
-        if (el) scene.updateElementQuadMode(id, el.quadMode === 'rect' ? 'free' : 'rect');
-      }
+    case 'set-quad-mode':
+      scene.updateElementQuadMode(cmd.targetId, cmd.mode);
       break;
     case 'set-opacity':
       for (const id of cmd.targetIds) scene.updateElement(id, { opacity: cmd.opacity });
@@ -385,6 +480,12 @@ function handleWorldCommand(cmd: WorldCommand) {
       scene.raiseDock(cmd.gridId, true);
       multiMonitor.bringGridDockToFront(cmd.gridId);
       break;
+    case 'dock-state-change':
+      scene.handleDockStateChange(cmd.gridId, cmd.state);
+      break;
+    case 'set-grid-bounds':
+      scene.setGridBounds(cmd.gridId, cmd.bounds);
+      break;
     case 'rename-target':
       scene.renameTarget(cmd.targetId, cmd.label);
       multiMonitor.syncGridDockTitle(cmd.targetId, cmd.label);
@@ -395,8 +496,17 @@ function handleWorldCommand(cmd: WorldCommand) {
     case 'move-down':
       scene.moveElementLayerOrder(cmd.targetId, 'down');
       break;
+    case 'bring-front':
+      scene.bringTargetsFront(cmd.targetIds);
+      break;
+    case 'send-back':
+      scene.sendTargetsBack(cmd.targetIds);
+      break;
     case 'reorder-element':
       scene.reorderElementLayerOrder(cmd.id, cmd.targetDisplayIndex);
+      break;
+    case 'set-layers-visible':
+      layersVisible.value = cmd.visible;
       break;
     case 'group-targets':
       windowAttach.detachTargetIds(cmd.targetIds);
@@ -407,19 +517,24 @@ function handleWorldCommand(cmd: WorldCommand) {
       scene.ungroupTarget(cmd.groupId);
       break;
     case 'remove-targets':
+      suppressDraftSavesForTargets(cmd.targetIds);
       windowAttach.detachTargetIds(cmd.targetIds);
       scene.removeTargets(cmd.targetIds);
       break;
     case 'reset-size':
+      pendingSpawnMonitorId = cmd.monitorId ?? null;
       scene.resetTargetsSize(cmd.targetIds);
+      pendingSpawnMonitorId = null;
       multiMonitor.recoverOffScreenElements();
       break;
     case 'add-grid':
+      pendingSpawnMonitorId = cmd.monitorId ?? null;
       scene.addPenpaGrid();
+      pendingSpawnMonitorId = null;
       multiMonitor.reconcileNativeDockSurfaces();
       break;
-    case 'add-image':
-      mediaImport.triggerImagePicker();
+    case 'update-media-natural-size':
+      mediaImport.handleMediaNaturalSizeChange(cmd.targetId, cmd.w, cmd.h);
       break;
     case 'set-workspace-mode':
       void handleBackdropModeUpdate(cmd.mode);
@@ -453,6 +568,9 @@ function handleWorldCommand(cmd: WorldCommand) {
     case 'set-reset-hotkey':
       simpleOverlayResetHotkey.value = cmd.binding;
       break;
+    case 'set-hotkey-window-state':
+      hotkeyWindowState.value = cmd.state;
+      break;
     case 'reset-simple-overlay-workspace':
       scene.resetSimpleOverlayWorkspace();
       multiMonitor.recoverOffScreenElements();
@@ -466,6 +584,21 @@ function handleWorldCommand(cmd: WorldCommand) {
       break;
     case 'set-global-scale':
       globalScale.value = cmd.scale;
+      break;
+    case 'set-penpa-scale':
+      penpaScale.value = cmd.scale;
+      break;
+    case 'set-penpa-blur-opacity':
+      penpaBlurOpacity.value = cmd.opacity;
+      break;
+    case 'set-custom-css-enabled':
+      customCssEnabled.value = cmd.enabled;
+      break;
+    case 'set-custom-css':
+      customCss.value = cmd.css;
+      break;
+    case 'set-show-unavailable-options':
+      showUnavailableOptions.value = cmd.enabled;
       break;
     case 'set-button-display-mode':
       buttonDisplayMode.value = cmd.mode;
@@ -515,12 +648,23 @@ function handleWorldCommand(cmd: WorldCommand) {
   multiMonitor.scheduleWorldStateBroadcast();
 }
 
+function suppressDraftSavesForTargets(targetIds: string[]) {
+  for (const tid of targetIds) {
+    for (const member of getMemberElementsForTarget(tid)) {
+      if (member.kind === 'grid') {
+        multiMonitor.linkedDockBridges.value.get(member.id)?.suppressDraftSave?.();
+      }
+    }
+  }
+}
+
 const multiMonitor = useMultiMonitorHost({
   platform,
   backdropMode,
   elements: scene.elements,
   groups: scene.groups,
   gridElements: scene.gridElements,
+  gridDockStates: scene.gridDockStates,
   isAnyModalOpen: modalDialogOpen,
   getTargetById,
   getMemberElements: getMemberElementsForTarget,
@@ -531,7 +675,36 @@ const multiMonitor = useMultiMonitorHost({
     overlaySync.scheduleSyncOverlayHitRegions();
   },
   onAllWindowsBlurred: () => handleWindowFocusLost(),
-  onForwardDrop: (dt) => mediaImport.handleDropTransfer(dt),
+  onForwardDrop: (dt, monitorId) => {
+    pendingSpawnMonitorId = monitorId ?? null;
+    const ok = mediaImport.handleDropTransfer(dt);
+    pendingSpawnMonitorId = null;
+    return ok;
+  },
+  onImportImageFiles: (files, monitorId) => {
+    pendingSpawnMonitorId = monitorId ?? null;
+    mediaImport.importImageFiles(files);
+    pendingSpawnMonitorId = null;
+  },
+  onAddScreenStream: (stream, monitorId) => {
+    pendingSpawnMonitorId = monitorId ?? null;
+    const promise = mediaImport.attachScreenStream(stream);
+    pendingSpawnMonitorId = null;
+    return promise;
+  },
+  getScreenStream: (streamId) => scene.screenStreams.value.get(streamId) ?? null,
+  onDispatchKeyToActiveBridge: (type, init) => {
+    const b = resolveActiveBridge();
+    if (b && b.isReady()) {
+      b.dispatchKey(type, init);
+    }
+  },
+  onBeforeDockModeSwitch: () => {
+    flushAllStateNow();
+  },
+  onDockBridgeReady: (_gridId, bridge) => {
+    syncPenpaThemeAndCssForBridge(bridge);
+  },
   onPersistScene: () => {
     multiMonitor.scheduleWorldStateBroadcast();
   },
@@ -539,6 +712,7 @@ const multiMonitor = useMultiMonitorHost({
 });
 
 getMultiMonitorTransform = () => multiMonitor.mainViewportTransform.value;
+getMultiMonitorSpawnViewport = (monitorId) => multiMonitor.getSpawnViewport(monitorId);
 
 const windowAttach = useWindowAttachment({
   platform,
@@ -564,6 +738,8 @@ const mainProjection = useViewportProjection({
   activeLayerTargets: scene.activeLayerTargets,
   selectedTargets: scene.selectedTargets,
   hiddenAttachedTargetIds: windowAttach.hiddenAttachedTargetIds,
+  activeDraggingElementIds,
+  toolbarHiddenTargetIds: scene.toolbarHiddenTargetIds,
   isDesktopCoordSpace: multiMonitor.elementsInDesktopCoords,
   monitor: multiMonitor.mainMonitor,
   monitors: multiMonitor.osMonitors,
@@ -575,6 +751,34 @@ function resolveGridBridge(gridId: string): PenpaIframeBridge | null {
     return multiMonitor.linkedDockBridges.value.get(gridId) ?? null;
   }
   return scene.gridBridges.value.get(gridId) ?? null;
+}
+
+function resolveActiveBridge(): PenpaIframeBridge | null {
+  if (!multiMonitor.nativeDocksActive.value) {
+    return scene.activeBridge.value;
+  }
+  const sel = scene.singleSelectedTarget.value;
+  if (sel) {
+    if (sel.kind === 'grid') {
+      return resolveGridBridge(sel.id);
+    }
+    if (sel.kind === 'group') {
+      const groupGrids = sel.members.filter((m) => m.kind === 'grid');
+      if (groupGrids.length === 0) return null;
+      const preferred =
+        groupGrids.find((g) => g.visible && resolveGridBridge(g.id)) ?? groupGrids[0];
+      return resolveGridBridge(preferred.id);
+    }
+    return null;
+  }
+  const focusedId = scene.focusedDockId.value;
+  if (focusedId) {
+    const focusedBridge = resolveGridBridge(focusedId);
+    if (focusedBridge) return focusedBridge;
+  }
+  const activeGrid =
+    scene.gridElements.value.find((g) => g.visible || scene.isDockEffectivelyVisible(g)) ?? null;
+  return activeGrid ? resolveGridBridge(activeGrid.id) : null;
 }
 
 const overlaySync = useOverlaySync({
@@ -792,6 +996,9 @@ function flushAllStateNow() {
   for (const b of scene.gridBridges.value.values()) {
     b.saveDraftNow?.();
   }
+  for (const b of multiMonitor.linkedDockBridges.value.values()) {
+    b.saveDraftNow?.();
+  }
 }
 
 async function flushAllStateNowAsync(token?: string) {
@@ -962,7 +1169,7 @@ function onWindowKey(type: 'keydown' | 'keyup', e: KeyboardEvent) {
     return;
   }
 
-  const b = scene.activeBridge.value;
+  const b = resolveActiveBridge();
   if (!b || !b.isReady()) return;
 
   b.dispatchKey(type, {
@@ -985,6 +1192,7 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function handleWindowFocusLost() {
+  handleUnifiedMoveEnd();
   viewportNav.spacePanning.value = false;
   viewportNav.endMiddlePan();
   scene.handleWindowFocusLostScene();
@@ -993,6 +1201,10 @@ function handleWindowFocusLost() {
 function onWindowBlur() {
   viewportNav.spacePanning.value = false;
   viewportNav.endMiddlePan();
+  if (multiMonitor.multiMonitorOverlayActive.value) {
+    multiMonitor.scheduleFocusCheck();
+    return;
+  }
   window.setTimeout(() => {
     if (!document.hasFocus()) {
       handleWindowFocusLost();
@@ -1296,9 +1508,9 @@ const fileInputRef = mediaImport.fileInputEl;
           @select="scene.selectElement"
           @focus-multi-member="scene.focusMultiMember"
           @draw-interact="(id) => { scene.onGridDrawInteract(id); multiMonitor.bringGridDockToFront(id); }"
-          @move-start="scene.handleMoveStart"
-          @translate-by="scene.handleTranslateBy"
-          @move-end="scene.handleMoveEnd"
+          @move-start="handleUnifiedMoveStart"
+          @translate-by="handleUnifiedTranslateBy"
+          @move-end="handleUnifiedMoveEnd"
           @update-corners="scene.updateElementCorners"
           @update-crop-draft="scene.updateCropDraft"
           @toggle-crop="(id) => { if (fullCanvasEnabled && scene.getGroupForElement(id)) return; scene.cropDraft.value?.elementId === id ? scene.cancelCropDraft() : scene.startCropMode(id); }"
@@ -1317,9 +1529,9 @@ const fileInputRef = mediaImport.fileInputEl;
           :space-panning="backdropMode === 'canvas' && viewportNav.spacePanning.value"
           @select="scene.selectElement"
           @focus-multi-member="scene.focusMultiMember"
-          @move-start="scene.handleMoveStart"
-          @translate-by="scene.handleTranslateBy"
-          @move-end="scene.handleMoveEnd"
+          @move-start="handleUnifiedMoveStart"
+          @translate-by="handleUnifiedTranslateBy"
+          @move-end="handleUnifiedMoveEnd"
           @update-corners="scene.updateElementCorners"
           @update-crop-draft="scene.updateCropDraft"
           @update-natural-size="mediaImport.handleMediaNaturalSizeChange"
@@ -1358,7 +1570,7 @@ const fileInputRef = mediaImport.fileInputEl;
         @toggle-attach="windowAttach.toggleAttachTargets"
         @bring-front="scene.bringTargetsFront"
         @send-back="scene.sendTargetsBack"
-        @remove-element="(ids) => { windowAttach.detachTargetIds(ids); scene.removeTargets(ids); }"
+        @remove-element="(ids) => { suppressDraftSavesForTargets(ids); windowAttach.detachTargetIds(ids); scene.removeTargets(ids); }"
         @lock-element="scene.lockTargets"
         @unlock-element="scene.handleUnlockElement"
         @toolbar-bounds-change="(r) => (toolbarRect = r)"
@@ -1442,9 +1654,9 @@ const fileInputRef = mediaImport.fileInputEl;
         :attached-targets="windowAttach.attachedTargets.value"
         @update:backdrop-mode="handleBackdropModeUpdate"
         @unavailable-click="handleUnavailableClick"
-        @add-grid="() => scene.addPenpaGrid()"
-        @add-image="mediaImport.triggerImagePicker"
-        @add-screen="mediaImport.addScreenProjection"
+        @add-grid="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; scene.addPenpaGrid(); pendingSpawnMonitorId = null; }"
+        @add-image="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; mediaImport.triggerImagePicker(); }"
+        @add-screen="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; void mediaImport.addScreenProjection(); }"
         @select-element="scene.selectElement"
         @toggle-visible="(id) => scene.toggleTargetsVisible([id], 'layers')"
         @toggle-lock="scene.toggleElementLock"
@@ -1454,7 +1666,7 @@ const fileInputRef = mediaImport.fileInputEl;
         @move-up="(id) => scene.moveElementLayerOrder(id, 'up')"
         @move-down="(id) => scene.moveElementLayerOrder(id, 'down')"
         @reorder-element="scene.reorderElementLayerOrder"
-        @remove-element="(id) => { windowAttach.detachTargetIds([id]); scene.removeElement(id); }"
+        @remove-element="(id) => { suppressDraftSavesForTargets([id]); windowAttach.detachTargetIds([id]); scene.removeElement(id); }"
         @rename-element="scene.renameTarget"
         @open-settings="multiMonitor.modalMonitorId.value = multiMonitor.mainMonitor.value?.id ?? null; openSettings()"
         @close-overlay="handleCloseOverlay"

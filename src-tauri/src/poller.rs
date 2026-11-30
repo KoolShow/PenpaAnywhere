@@ -47,6 +47,7 @@ fn is_any_mouse_button_down() -> bool {
 pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
     thread::spawn(move || {
         let mut last_emitted_cursors: HashMap<String, (f64, f64)> = HashMap::new();
+        let mut last_cursor_in_window: HashMap<String, bool> = HashMap::new();
         let mut last_safe_insets: HashMap<String, SafeAreaInsets> = HashMap::new();
         let mut last_global_cursor: (f64, f64) = (-10000.0, -10000.0);
         let mut last_cursor_monitor_id: Option<String> = None;
@@ -128,7 +129,7 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                             read_window_safe_area_insets(&main_win, is_overlay, main_mon.as_ref());
                         if last_safe_insets.get("main").copied() != Some(insets) {
                             last_safe_insets.insert("main".to_string(), insets);
-                            let _ = main_win.emit("safe-area-insets-changed", insets);
+                            let _ = main_win.emit_to("main", "safe-area-insets-changed", insets);
                         }
                     }
                     if is_overlay {
@@ -141,7 +142,7 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                                 let insets = read_window_safe_area_insets(&sec_win, true, mon);
                                 if last_safe_insets.get(lbl).copied() != Some(insets) {
                                     last_safe_insets.insert(lbl.clone(), insets);
-                                    let _ = sec_win.emit("safe-area-insets-changed", insets);
+                                    let _ = sec_win.emit_to(lbl, "safe-area-insets-changed", insets);
                                     let _ = app.emit_to(
                                         "main",
                                         "safe-area-insets-for",
@@ -178,7 +179,7 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                         let insets = read_window_safe_area_insets(&main_win, is_overlay, None);
                         if last_safe_insets.get("main").copied() != Some(insets) {
                             last_safe_insets.insert("main".to_string(), insets);
-                            let _ = main_win.emit("safe-area-insets-changed", insets);
+                            let _ = main_win.emit_to("main", "safe-area-insets-changed", insets);
                         }
                     }
                 }
@@ -222,15 +223,27 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                 }
             }
 
-            if drag_active
-                && ((cx - last_global_cursor.0).abs() >= 1.0
-                    || (cy - last_global_cursor.1).abs() >= 1.0)
-            {
-                last_global_cursor = (cx, cy);
-                let _ = app.emit_to("main", "overlay-global-cursor", (cx, cy));
+            if !is_overlay {
+                last_global_cursor = (-10000.0, -10000.0);
+                continue;
             }
 
-            if multi_enabled && is_overlay && !drag_active && !monitors_snapshot.is_empty() {
+            if multi_enabled && drag_active {
+                if (cx - last_global_cursor.0).abs() >= 1.0
+                    || (cy - last_global_cursor.1).abs() >= 1.0
+                {
+                    last_global_cursor = (cx, cy);
+                    let _ = app.emit_to("main", "overlay-global-cursor", (cx, cy));
+                }
+            } else {
+                last_global_cursor = (-10000.0, -10000.0);
+            }
+
+            if multi_enabled
+                && !drag_active
+                && !mouse_down
+                && !monitors_snapshot.is_empty()
+            {
                 if let Some(cur_mon) =
                     find_monitor_for_point(&monitors_snapshot, cx.round() as i32, cy.round() as i32)
                 {
@@ -306,7 +319,9 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                     && local_y >= -24.0
                     && local_y <= css_h + 24.0;
 
+                let was_in_win = last_cursor_in_window.get(&label).copied().unwrap_or(false);
                 if cursor_in_win {
+                    last_cursor_in_window.insert(label.clone(), true);
                     let prev = last_emitted_cursors
                         .get(&label)
                         .copied()
@@ -314,7 +329,7 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                     if (local_x - prev.0).abs() >= 2.0 || (local_y - prev.1).abs() >= 2.0 {
                         last_emitted_cursors.insert(label.clone(), (local_x, local_y));
                         if label == "main" {
-                            let _ = win.emit("overlay-cursor-pos", (local_x, local_y));
+                            let _ = app.emit_to("main", "overlay-cursor-pos", (local_x, local_y));
                         } else {
                             let _ = app.emit_to(
                                 "main",
@@ -322,6 +337,18 @@ pub fn spawn_overlay_poller(app: AppHandle, state: Arc<Mutex<HitState>>) {
                                 (label.clone(), local_x, local_y),
                             );
                         }
+                    }
+                } else if was_in_win {
+                    last_cursor_in_window.insert(label.clone(), false);
+                    last_emitted_cursors.insert(label.clone(), (-10000.0, -10000.0));
+                    if label == "main" {
+                        let _ = app.emit_to("main", "overlay-cursor-pos", (-10000.0, -10000.0));
+                    } else {
+                        let _ = app.emit_to(
+                            "main",
+                            "overlay-cursor-pos-for",
+                            (label.clone(), -10000.0, -10000.0),
+                        );
                     }
                 }
 

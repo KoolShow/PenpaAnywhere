@@ -83,8 +83,10 @@ pub fn find_monitor_for_point(
         .iter()
         .min_by_key(|m| {
             let r = m.desktop_rect;
-            let cx = r.x + (r.w as i32) / 2;
-            let cy = r.y + (r.h as i32) / 2;
+            let x2 = r.x.saturating_add(r.w.min(i32::MAX as u32) as i32);
+            let y2 = r.y.saturating_add(r.h.min(i32::MAX as u32) as i32);
+            let cx = px.clamp(r.x, x2);
+            let cy = py.clamp(r.y, y2);
             let dx = (px - cx) as i64;
             let dy = (py - cy) as i64;
             dx * dx + dy * dy

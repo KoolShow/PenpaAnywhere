@@ -1,12 +1,21 @@
 import type { Point2D } from './homography';
 import type {
+  CropDraft,
   ElementGroup,
   GridElement,
   ImageElement,
-  MediaCrop,
+  QuadMode,
+  ScreenElement,
 } from './canvasItems';
+import type { GridBoundsNormalized } from './penpaBridge';
 import type { BlendRenderMode } from './webglOverlay';
-import type { ButtonDisplayMode, PersistedBarState, ThemeMode } from './storage';
+import type {
+  ButtonDisplayMode,
+  PersistedBarState,
+  PersistedDockState,
+  PersistedHotkeyWindowState,
+  ThemeMode,
+} from './storage';
 import type { AppLocale } from './i18n';
 import type { MonitorDescriptor } from './world';
 import type { UnavailableReasonKey } from './unavailable';
@@ -20,7 +29,14 @@ export type SerializedImageElement = Omit<ImageElement, 'corners'> & {
   corners: [Point2D, Point2D, Point2D, Point2D];
 };
 
-export type SerializedWorldElement = SerializedGridElement | SerializedImageElement;
+export type SerializedScreenElement = Omit<ScreenElement, 'corners'> & {
+  corners: [Point2D, Point2D, Point2D, Point2D];
+};
+
+export type SerializedWorldElement =
+  | SerializedGridElement
+  | SerializedImageElement
+  | SerializedScreenElement;
 
 export interface HostToastState {
   message: string;
@@ -47,10 +63,17 @@ export interface WorldStateSnapshot {
   groups: ElementGroup[];
   selectedTargetIds: string[];
   focusedDockId: string | null;
-  activeCropTargetId: string | null;
+  cropDraft: CropDraft | null;
   hoveredLockedId: string | null;
+  toolbarHiddenTargetIds: string[];
   activeDraggingElementIds: string[];
+  layersVisible: boolean;
   globalScale: number;
+  penpaScale: number;
+  penpaBlurOpacity: number;
+  customCssEnabled: boolean;
+  customCss: string;
+  showUnavailableOptions: boolean;
   buttonDisplayMode: ButtonDisplayMode;
   locale: AppLocale;
   themeMode: ThemeMode;
@@ -60,10 +83,16 @@ export interface WorldStateSnapshot {
   settingsOpen: boolean;
   scaleWindowOpen: boolean;
   hotkeyWindowOpen: boolean;
+  hotkeyWindowState: PersistedHotkeyWindowState | undefined;
   simpleOverlayResetHotkey: HotkeyBinding | null;
+  highlightSettingKey: 'overlayFullCanvas' | null;
   highlightSettingTick: number;
   unavailableReasonKey: UnavailableReasonKey | null;
+  defaultBarState: PersistedBarState | null;
   barByMonitor: Record<string, PersistedBarState>;
+  gridDockStates: Record<string, PersistedDockState>;
+  gridBoundsById: Record<string, GridBoundsNormalized>;
+  linkedHighlightQuad: [Point2D, Point2D, Point2D, Point2D] | null;
   attachedTargets: Record<string, string>;
   hiddenAttachedTargetIds: string[];
   hostToast: HostToastState | null;
@@ -85,9 +114,13 @@ export interface WorldGeometryDelta {
  */
 export type WorldCommand =
   | { type: 'select-target'; targetId: string | null; additive?: boolean }
+  | { type: 'focus-multi-member'; targetId: string }
   | { type: 'clear-selection' }
-  | { type: 'drag-move-start'; targetId: string; startDesktop: Point2D; sourceMonitorId: string }
-  | { type: 'drag-move-end' }
+  | { type: 'move-start'; leafId: string }
+  | { type: 'translate-by'; leafId: string; dxWorld: number; dyWorld: number }
+  | { type: 'move-end' }
+  | { type: 'resize-start'; targetId: string }
+  | { type: 'resize-end' }
   | {
       type: 'update-corners';
       targetId: string;
@@ -96,30 +129,35 @@ export type WorldCommand =
     }
   | { type: 'commit-corners'; targetId: string }
   | { type: 'start-crop'; targetId: string }
-  | { type: 'finish-crop' }
-  | { type: 'update-crop'; targetId: string; crop: MediaCrop }
-  | { type: 'reset-crop'; targetId: string }
+  | { type: 'update-crop-draft'; draft: CropDraft }
+  | { type: 'commit-crop' }
+  | { type: 'cancel-crop' }
   | { type: 'lock-targets'; targetIds: string[] }
   | { type: 'unlock-targets'; targetIds: string[] }
-  | { type: 'toggle-visible'; targetIds: string[] }
+  | { type: 'toggle-visible'; targetIds: string[]; source?: 'toolbar' | 'layers' }
   | { type: 'toggle-passthrough'; targetIds: string[] }
-  | { type: 'toggle-quad-mode'; targetIds: string[] }
+  | { type: 'set-quad-mode'; targetId: string; mode: QuadMode }
   | { type: 'set-opacity'; targetIds: string[]; opacity: number }
   | { type: 'set-blend-mode'; targetIds: string[]; mode: BlendRenderMode }
   | { type: 'toggle-enhance-opacity'; targetIds: string[] }
   | { type: 'toggle-dock'; targetIds: string[] }
   | { type: 'dock-visible'; gridId: string; visible: boolean }
   | { type: 'dock-focus'; gridId: string }
+  | { type: 'dock-state-change'; gridId: string; state: PersistedDockState }
+  | { type: 'set-grid-bounds'; gridId: string; bounds: GridBoundsNormalized }
   | { type: 'rename-target'; targetId: string; label: string }
   | { type: 'move-up'; targetId: string }
   | { type: 'move-down'; targetId: string }
+  | { type: 'bring-front'; targetIds: string[] }
+  | { type: 'send-back'; targetIds: string[] }
   | { type: 'reorder-element'; id: string; targetDisplayIndex: number }
+  | { type: 'set-layers-visible'; visible: boolean }
   | { type: 'group-targets'; targetIds: string[] }
   | { type: 'ungroup-target'; groupId: string }
   | { type: 'remove-targets'; targetIds: string[] }
-  | { type: 'reset-size'; targetIds: string[] }
+  | { type: 'reset-size'; targetIds: string[]; monitorId?: string }
   | { type: 'add-grid'; monitorId?: string }
-  | { type: 'add-image'; monitorId?: string }
+  | { type: 'update-media-natural-size'; targetId: string; w: number; h: number }
   | { type: 'set-workspace-mode'; mode: 'overlay' | 'canvas' }
   | { type: 'toggle-always-on-top' }
   | { type: 'open-settings'; monitorId?: string }
@@ -129,10 +167,16 @@ export type WorldCommand =
   | { type: 'open-hotkeys'; monitorId?: string }
   | { type: 'close-hotkeys' }
   | { type: 'set-reset-hotkey'; binding: HotkeyBinding | null }
+  | { type: 'set-hotkey-window-state'; state: PersistedHotkeyWindowState }
   | { type: 'reset-simple-overlay-workspace' }
   | { type: 'set-multi-monitor-enabled'; enabled: boolean }
   | { type: 'set-overlay-full-canvas'; enabled: boolean }
   | { type: 'set-global-scale'; scale: number }
+  | { type: 'set-penpa-scale'; scale: number }
+  | { type: 'set-penpa-blur-opacity'; opacity: number }
+  | { type: 'set-custom-css-enabled'; enabled: boolean }
+  | { type: 'set-custom-css'; css: string }
+  | { type: 'set-show-unavailable-options'; enabled: boolean }
   | { type: 'set-button-display-mode'; mode: ButtonDisplayMode }
   | { type: 'set-locale'; locale: AppLocale }
   | { type: 'set-theme-mode'; mode: ThemeMode }

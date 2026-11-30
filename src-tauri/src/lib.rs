@@ -308,6 +308,7 @@ pub fn run() {
             emit_safe_area_insets(&window, true, resolved_main.as_ref());
 
             let win_for_evt = window.clone();
+            let app_for_close = app_handle.clone();
             let state_for_evt = Arc::clone(&state_for_setup);
             let last_overlay_mon = Arc::new(Mutex::new(
                 window
@@ -383,6 +384,9 @@ pub fn run() {
                 tauri::WindowEvent::ThemeChanged(theme) => {
                     let is_dark = matches!(theme, Theme::Dark);
                     handle_system_theme_update(&win_for_evt, &state_for_evt, is_dark);
+                }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    app_for_close.exit(0);
                 }
                 _ => {}
             });

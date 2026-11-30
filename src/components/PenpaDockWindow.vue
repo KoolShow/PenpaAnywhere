@@ -117,6 +117,17 @@ function moveDockBy(dx: number, dy: number) {
 }
 
 function resizeDockBy(dw: number, dh: number) {
+  if (props.nativeWindowMode) {
+    const nextW = Math.max(260, Math.min(1400, Math.round(size.value.w + dw)));
+    const nextH = Math.max(160, Math.min(1200, Math.round(size.value.h + dh)));
+    size.value.w = nextW;
+    size.value.h = nextH;
+    emit('native-resize-to', nextW + 8, nextH + 8);
+    userPositioned = true;
+    persistDockState();
+    emitBounds();
+    return;
+  }
   const safe = safeAreaInsets.value;
   const maxW = Math.max(260, window.innerWidth - safe.right - pos.value.x - 4);
   const maxH = Math.max(160, window.innerHeight - safe.bottom - pos.value.y - 4);
@@ -358,14 +369,15 @@ function formatPercent(v: number): string {
 }
 
 const savedDock = props.initialDockState;
-const hasSavedPos =
+let savedDockRatio: { xRatio: number; yRatio: number } | null =
   typeof savedDock?.xRatio === 'number' &&
   Number.isFinite(savedDock.xRatio) &&
   typeof savedDock?.yRatio === 'number' &&
-  Number.isFinite(savedDock.yRatio);
-let userPositioned = hasSavedPos;
-let appliedSavedRatio = hasSavedPos && window.innerWidth > 1 && window.innerHeight > 1;
-let desktopDefaultApplied = !hasSavedPos && window.innerWidth >= 700;
+  Number.isFinite(savedDock.yRatio)
+    ? { xRatio: savedDock.xRatio, yRatio: savedDock.yRatio }
+    : null;
+let userPositioned = savedDockRatio !== null;
+let desktopDefaultApplied = !savedDockRatio && window.innerWidth >= 700;
 
 const collapsed = ref(savedDock?.collapsed ?? false);
 const readyState = ref(false);
@@ -410,12 +422,12 @@ const initSafeDock = safeAreaInsets.value;
 // Default floating tool window size fits Penpa+ native 600px #buttons with zero layout distortion
 const pos = ref({
   x:
-    appliedSavedRatio && typeof savedDock?.xRatio === 'number'
-      ? Math.round(savedDock.xRatio * window.innerWidth)
+    savedDockRatio && window.innerWidth > 1
+      ? Math.round(savedDockRatio.xRatio * window.innerWidth)
       : initSafeDock.left + 20 + cascadeOffset,
   y:
-    appliedSavedRatio && typeof savedDock?.yRatio === 'number'
-      ? Math.round(savedDock.yRatio * window.innerHeight)
+    savedDockRatio && window.innerHeight > 1
+      ? Math.round(savedDockRatio.yRatio * window.innerHeight)
       : initSafeDock.top + 64 + cascadeOffset,
 });
 const size = ref({
@@ -427,9 +439,13 @@ function persistDockState() {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   if (vw <= 1 || vh <= 1) return;
-  emit('dock-state-change', {
+  savedDockRatio = {
     xRatio: pos.value.x / vw,
     yRatio: pos.value.y / vh,
+  };
+  emit('dock-state-change', {
+    xRatio: savedDockRatio.xRatio,
+    yRatio: savedDockRatio.yRatio,
     w: size.value.w,
     h: size.value.h,
     scale: props.penpaScale,
@@ -455,21 +471,15 @@ function emitBounds() {
 
 function clampPosition(isInitial = false) {
   if (props.nativeWindowMode) {
-    emit('native-resize-to', (collapsed.value ? collapsedW.value : size.value.w) + 8, (collapsed.value ? collapsedH.value : size.value.h) + 8);
     return;
   }
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   if (vw <= 1 || vh <= 1) return;
 
-  if (hasSavedPos && !appliedSavedRatio) {
-    appliedSavedRatio = true;
-    if (typeof savedDock?.xRatio === 'number' && Number.isFinite(savedDock.xRatio)) {
-      pos.value.x = Math.round(savedDock.xRatio * vw);
-    }
-    if (typeof savedDock?.yRatio === 'number' && Number.isFinite(savedDock.yRatio)) {
-      pos.value.y = Math.round(savedDock.yRatio * vh);
-    }
+  if (savedDockRatio && !isInteracting.value) {
+    pos.value.x = Math.round(savedDockRatio.xRatio * vw);
+    pos.value.y = Math.round(savedDockRatio.yRatio * vh);
   }
 
   const safe = safeAreaInsets.value;
@@ -484,7 +494,7 @@ function clampPosition(isInitial = false) {
     pos.value.x = safe.left + 6;
     pos.value.y = Math.max(minY + 56, vh - safe.bottom - size.value.h - 12);
   } else {
-    if (!hasSavedPos && !desktopDefaultApplied && !userPositioned) {
+    if (!savedDockRatio && !userPositioned) {
       desktopDefaultApplied = true;
       pos.value.x = safe.left + 20 + cascadeOffset;
       pos.value.y = safe.top + 64 + cascadeOffset;
@@ -570,8 +580,8 @@ function startResize(e: PointerEvent) {
   dragPointerId = e.pointerId;
   isInteracting.value = true;
   dragStart = {
-    x: e.clientX,
-    y: e.clientY,
+    x: props.nativeWindowMode ? e.screenX : e.clientX,
+    y: props.nativeWindowMode ? e.screenY : e.clientY,
     origX: pos.value.x,
     origY: pos.value.y,
     origW: size.value.w,
@@ -587,19 +597,20 @@ function onDragMove(e: PointerEvent) {
   const safe = safeAreaInsets.value;
   const minX = safe.left + 4;
   const minY = safe.top + 4;
-  const dx = e.clientX - dragStart.x;
-  const dy = e.clientY - dragStart.y;
+  const useScreenCoords = Boolean(props.nativeWindowMode && dragMode === 'resize');
+  const dx = (useScreenCoords ? e.screenX : e.clientX) - dragStart.x;
+  const dy = (useScreenCoords ? e.screenY : e.clientY) - dragStart.y;
   if (dragMode === 'move' && !dragMoved) {
     if (Math.hypot(dx, dy) < 4) return;
     dragMoved = true;
     isInteracting.value = true;
+    dragCapturedEl = tryCapturePointer(dragSourceEl, e.pointerId);
     if (props.nativeWindowMode) {
       const targetW = (collapsed.value ? collapsedW.value : size.value.w) + 8;
       const targetH = (collapsed.value ? collapsedH.value : size.value.h) + 8;
       emit('native-drag-start', targetW, targetH);
       return;
     }
-    dragCapturedEl = tryCapturePointer(dragSourceEl, e.pointerId);
     if (!dragGlobalHeld) {
       dragGlobalHeld = true;
       beginGlobalDrag();
@@ -648,7 +659,15 @@ function onWindowDockBlur() {
 function toggleCollapsed() {
   collapsed.value = !collapsed.value;
   if (collapsed.value) closeRenderBarMenus();
-  clampPosition(false);
+  if (props.nativeWindowMode) {
+    emit(
+      'native-resize-to',
+      (collapsed.value ? collapsedW.value : size.value.w) + 8,
+      (collapsed.value ? collapsedH.value : size.value.h) + 8,
+    );
+  } else {
+    clampPosition(false);
+  }
   persistDockState();
 }
 
@@ -737,12 +756,21 @@ onBeforeUnmount(() => {
 function restoreForWorkspace() {
   collapsed.value = false;
   closeRenderBarMenus();
-  clampPosition(false);
+  if (props.nativeWindowMode) {
+    emit('native-resize-to', size.value.w + 8, size.value.h + 8);
+  } else {
+    clampPosition(false);
+  }
   persistDockState();
+}
+
+function cancelNativeDrag() {
+  if (dragMode) finishDockDrag(false);
 }
 
 defineExpose({
   restoreForWorkspace,
+  cancelNativeDrag,
 });
 </script>
 
@@ -751,7 +779,7 @@ defineExpose({
   <section
     ref="dockEl"
     class="ac-dock"
-    :class="{ collapsed, hidden: !visible, animating: !isInteracting, focused: isFocusedDock, 'linked-highlight': linkedHighlight }"
+    :class="{ collapsed, hidden: !visible, animating: !isInteracting && !nativeWindowMode, focused: isFocusedDock, 'linked-highlight': linkedHighlight }"
     :data-grid-id="gridId"
     :style="
       nativeWindowMode

@@ -600,9 +600,18 @@ export function initDynamicThemeBridge(): void {
     const openerHost = getOpenerSharedHost();
     if (openerHost) {
       const applyHostTokens = (tokens: Record<string, string>) => {
-        const rootStyle = document.documentElement.style;
-        for (const [k, v] of Object.entries(tokens)) {
-          rootStyle.setProperty(k, v);
+        applyMd3Tokens(tokens);
+        try {
+          const openerRoot = (window.opener as Window | null)?.document?.documentElement;
+          if (openerRoot) {
+            const scheme = openerRoot.dataset.colorScheme || openerRoot.style.colorScheme;
+            if (scheme) {
+              document.documentElement.dataset.colorScheme = scheme;
+              document.documentElement.style.colorScheme = scheme;
+            }
+          }
+        } catch {
+          // ignore if opener document is unavailable
         }
       };
       applyHostTokens(openerHost.getMd3Tokens());

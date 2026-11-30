@@ -77,6 +77,7 @@ export interface UseCanvasSceneOptions {
   backdropMode: Ref<WorkspaceMode>;
   fullCanvasEnabled: Ref<boolean>;
   effectiveViewportTransform: Ref<WorldViewportTransform>;
+  getSpawnViewport?: () => { transform: WorldViewportTransform; width: number; height: number } | null;
   isBlockingUiAt: (x: number, y: number) => boolean;
   isAnyOverlayModalOpen: Ref<boolean>;
   barRect: Ref<{ x: number; y: number; w: number; h: number }>;
@@ -99,10 +100,12 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
   function makeDefaultCorners(
     vp: WorldViewportTransform = IDENTITY_VIEWPORT_TRANSFORM,
     cascadeIndex = 0,
+    viewportW?: number,
+    viewportH?: number,
   ): [Point2D, Point2D, Point2D, Point2D] {
     const safe = safeAreaInsets.value;
-    const w = window.innerWidth || 1280;
-    const h = window.innerHeight || 800;
+    const w = viewportW ?? (window.innerWidth || 1280);
+    const h = viewportH ?? (window.innerHeight || 800);
     const safeW = Math.max(120, w - safe.left - safe.right);
     const safeH = Math.max(120, h - safe.top - safe.bottom);
     const isPortrait = safeH > safeW;
@@ -1064,10 +1067,11 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
    */
   function resetTargetsSize(ids: ReadonlyArray<string>) {
     if (ids.length === 0) return;
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 800;
+    const spawn = options.getSpawnViewport?.();
+    const vw = spawn?.width ?? (window.innerWidth || 1280);
+    const vh = spawn?.height ?? (window.innerHeight || 800);
     const safe = safeAreaInsets.value;
-    const vp = effectiveViewportTransform.value;
+    const vp = spawn?.transform ?? effectiveViewportTransform.value;
     const gridNatMap = getGridNaturalSizeMap();
     const targetMap = new Map(activeLayerTargets.value.map((t) => [t.id, t]));
     const updatedCorners = new Map<string, [Point2D, Point2D, Point2D, Point2D]>();
@@ -1441,7 +1445,8 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
       }
     }
 
-    const vp = effectiveViewportTransform.value;
+    const spawn = options.getSpawnViewport?.();
+    const vp = spawn?.transform ?? effectiveViewportTransform.value;
     const shiftWorld = 36 / Math.max(0.1, vp.zoom || 1);
     const corners: [Point2D, Point2D, Point2D, Point2D] = sourceGrid
       ? [
@@ -1450,7 +1455,7 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
           { x: sourceGrid.corners[2].x + shiftWorld, y: sourceGrid.corners[2].y + shiftWorld },
           { x: sourceGrid.corners[3].x + shiftWorld, y: sourceGrid.corners[3].y + shiftWorld },
         ]
-      : makeDefaultCorners(vp, gridElements.value.length);
+      : makeDefaultCorners(vp, gridElements.value.length, spawn?.width, spawn?.height);
 
     if (sourceGrid && gridDockStates.value[sourceGrid.id]) {
       const srcDock = gridDockStates.value[sourceGrid.id];

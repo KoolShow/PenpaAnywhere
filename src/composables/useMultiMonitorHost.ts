@@ -9,6 +9,7 @@ import {
   loadPersistedState,
   patchPersistedState,
   type PersistedBarState,
+  type PersistedDockState,
 } from '../core/storage';
 import {
   clampQuadToVisibleMonitors,
@@ -51,6 +52,7 @@ export interface UseMultiMonitorHostOptions {
   elements: Ref<WorldElement[]>;
   groups: Ref<ElementGroup[]>;
   gridElements: Ref<GridElement[]>;
+  gridDockStates: Ref<Record<string, PersistedDockState>>;
   isAnyModalOpen: Ref<boolean>;
   getTargetById: (id: string) => SelectableTarget | null;
   getMemberElements: (id: string) => WorldElement[];
@@ -59,12 +61,24 @@ export interface UseMultiMonitorHostOptions {
   onBuildSnapshot: () => WorldStateSnapshot;
   onElementsGeometryChanged: (movedElements: WorldElement[]) => void;
   onAllWindowsBlurred: () => void;
-  onForwardDrop: (dt: DataTransfer | null) => boolean;
+  onForwardDrop: (dt: DataTransfer | null, monitorId?: string) => boolean;
+  onImportImageFiles: (files: File[], monitorId?: string) => void;
+  onAddScreenStream: (stream: MediaStream, monitorId?: string) => Promise<void>;
+  getScreenStream: (streamId: string) => MediaStream | null;
+  onDispatchKeyToActiveBridge?: SharedMultiMonitorHost['dispatchKeyToActiveBridge'];
+  onBeforeDockModeSwitch?: () => void;
+  onDockBridgeReady?: (gridId: string, bridge: PenpaIframeBridge) => void;
   onPersistScene: () => void;
   onSyncOverlayHitRegions: () => void;
 }
 
-interface ActiveMoveUnit {
+export interface SpawnViewport {
+  transform: WorldViewportTransform;
+  width: number;
+  height: number;
+}
+
+interface ActiveCrossMonitorUnit {
   el: WorldElement;
   initialCorners: [Point2D, Point2D, Point2D, Point2D];
   initialScale: number;
@@ -162,9 +176,23 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
     return osMonitors.value.find((m) => m.id === monitorId) ?? mainMonitor.value;
   }
 
+  function getSpawnViewport(monitorId?: string | null): SpawnViewport | null {
+    if (!elementsInDesktopCoords.value) return null;
+    const mon = getMonitorById(monitorId ?? activeControlBarMonitorId.value);
+    if (!mon) return null;
+    const scale = Math.max(0.5, mon.scale);
+    return {
+      transform: monitorToViewportTransform(mon),
+      width: Math.max(320, Math.round(mon.desktopRect.w / scale)),
+      height: Math.max(240, Math.round(mon.desktopRect.h / scale)),
+    };
+  }
+
   function getBarPositionForMonitor(monitorId: string | null): PersistedBarState | null {
-    if (!monitorId) return null;
-    return barPositionsByMonitor.value[monitorId] ?? null;
+    if (monitorId && barPositionsByMonitor.value[monitorId]) {
+      return barPositionsByMonitor.value[monitorId];
+    }
+    return loadPersistedState().bar ?? null;
   }
 
   function saveBarPositionForMonitor(monitorId: string, state: PersistedBarState) {
@@ -184,7 +212,15 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
       }
       barPositionsByMonitor.value = pruned;
     }
-    patchPersistedState({ barByMonitor: barPositionsByMonitor.value });
+    const patch: Parameters<typeof patchPersistedState>[0] = {
+      barByMonitor: barPositionsByMonitor.value,
+    };
+    // Keep main monitor's per-monitor bar state and canonical `bar` in sync so startup
+    // (before async monitor enumeration) and post-remount always land at the exact same spot.
+    if (monitorId === mainMonitor.value?.id) {
+      patch.bar = state;
+    }
+    patchPersistedState(patch);
   }
 
   // ---- Coordinate-space conversion (DIP <-> Desktop) & off-screen recovery ----
@@ -251,6 +287,7 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
   const themeSubs = new SubscriberRegistry<[Record<string, string>]>();
   const cursorSubsByLabel = new Map<string, SubscriberRegistry<[number, number]>>();
   const safeAreaSubsByLabel = new Map<string, SubscriberRegistry<[SafeAreaInsets]>>();
+  const surfaceDragEndedSubsByLabel = new Map<string, SubscriberRegistry<[]>>();
 
   let latestSnapshot: WorldStateSnapshot | null = null;
   let broadcastRaf = 0;
@@ -320,6 +357,7 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
       const next = new Map(linkedDockBridges.value);
       if (bridge) {
         next.set(gridId, bridge);
+        options.onDockBridgeReady?.(gridId, bridge);
       } else {
         next.delete(gridId);
       }
@@ -358,14 +396,34 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
       }
       return reg.subscribe(fn);
     },
+    subscribeSurfaceDragEnded(label, fn) {
+      let reg = surfaceDragEndedSubsByLabel.get(label);
+      if (!reg) {
+        reg = new SubscriberRegistry<[]>();
+        surfaceDragEndedSubsByLabel.set(label, reg);
+      }
+      return reg.subscribe(fn);
+    },
     notifyChildFocus() {
       cancelFocusCheck();
     },
     notifyChildBlur() {
       scheduleFocusCheck();
     },
-    forwardDrop(dt) {
-      return options.onForwardDrop(dt);
+    forwardDrop(dt, monitorId) {
+      return options.onForwardDrop(dt, monitorId);
+    },
+    importImageFiles(files, monitorId) {
+      options.onImportImageFiles(files, monitorId);
+    },
+    addScreenStream(stream, monitorId) {
+      return options.onAddScreenStream(stream, monitorId);
+    },
+    getScreenStream(streamId) {
+      return options.getScreenStream(streamId);
+    },
+    dispatchKeyToActiveBridge(type, init) {
+      options.onDispatchKeyToActiveBridge?.(type, init);
     },
   };
 
@@ -454,6 +512,9 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
         return;
       }
       const pos = computeInitialDockDesktopPos(idx);
+      const savedDock = options.gridDockStates.value[grid.id];
+      const logicalW = Math.max(268, Math.round((savedDock?.w ?? 660) + 8));
+      const logicalH = Math.max(168, Math.round((savedDock?.h ?? 420) + 8));
       const label = dockLabelForId(`dock-${grid.id}`);
       const query = new URLSearchParams({
         role: 'dock',
@@ -462,8 +523,8 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
         title: grid.label,
         desktopX: String(pos.x),
         desktopY: String(pos.y),
-        logicalW: '668',
-        logicalH: '428',
+        logicalW: String(logicalW),
+        logicalH: String(logicalH),
         visible: visible ? '1' : '0',
       }).toString();
       const child = openLinkedWindow(query, label);
@@ -483,16 +544,44 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
     void setNativeSurfaceTitle(`dock-${gridId}`, label);
   }
 
-  // ---- Cross-monitor drag with mixed-DPI rescaling ----
+  // ---- OS-driven cross-monitor drag with mixed-DPI rescaling ----
 
-  let activeMoveUnits: ActiveMoveUnit[] = [];
-  let activeMoveGlobalOrigin: Point2D | null = null;
+  let activeMoveUnits: ActiveCrossMonitorUnit[] = [];
+  let activeMoveOriginDesktop: Point2D | null = null;
+  let lastKnownGlobalCursor: Point2D | null = null;
 
-  function startCrossMonitorMove(targetId: string, startDesktop: Point2D) {
-    const members = options.getMemberElements(targetId);
-    if (members.length === 0) return;
-    activeMoveGlobalOrigin = { ...startDesktop };
-    activeMoveUnits = members.map((el) => {
+  function startCrossMonitorMove(movingElements: WorldElement[]) {
+    if (movingElements.length === 0) return;
+    activeMoveOriginDesktop = null;
+    // Compute a shared initialScale for members belonging to the same group so groups
+    // straddling mixed-DPI monitors do not deform relative to each other.
+    const groupScaleByElementId = new Map<string, number>();
+    for (const grp of options.groups.value) {
+      const members = movingElements.filter((el) => grp.memberIds.includes(el.id));
+      if (members.length < 2) continue;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const m of members) {
+        for (const p of m.corners) {
+          if (p.x < minX) minX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y > maxY) maxY = p.y;
+        }
+      }
+      const unionQuad: [Point2D, Point2D, Point2D, Point2D] = [
+        { x: minX, y: minY },
+        { x: maxX, y: minY },
+        { x: maxX, y: maxY },
+        { x: minX, y: maxY },
+      ];
+      const owner = findOwnerMonitorForDesktopQuad(unionQuad, osMonitors.value);
+      const scale = owner?.scale ?? mainMonitor.value?.scale ?? 1;
+      for (const m of members) groupScaleByElementId.set(m.id, scale);
+    }
+    activeMoveUnits = movingElements.map((el) => {
       const owner = findOwnerMonitorForDesktopQuad(el.corners, osMonitors.value);
       return {
         el,
@@ -502,15 +591,24 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
           { ...el.corners[2] },
           { ...el.corners[3] },
         ],
-        initialScale: owner?.scale ?? mainMonitor.value?.scale ?? 1,
+        initialScale:
+          groupScaleByElementId.get(el.id) ?? owner?.scale ?? mainMonitor.value?.scale ?? 1,
       };
     });
+    if (lastKnownGlobalCursor) {
+      activeMoveOriginDesktop = { ...lastKnownGlobalCursor };
+    }
   }
 
   function updateCrossMonitorMove(cursorDesktop: Point2D) {
-    if (!activeMoveGlobalOrigin || activeMoveUnits.length === 0) return;
-    const dx = cursorDesktop.x - activeMoveGlobalOrigin.x;
-    const dy = cursorDesktop.y - activeMoveGlobalOrigin.y;
+    lastKnownGlobalCursor = { ...cursorDesktop };
+    if (activeMoveUnits.length === 0) return;
+    if (!activeMoveOriginDesktop) {
+      activeMoveOriginDesktop = { ...cursorDesktop };
+      return;
+    }
+    const dx = cursorDesktop.x - activeMoveOriginDesktop.x;
+    const dy = cursorDesktop.y - activeMoveOriginDesktop.y;
     const cursorMon = findMonitorContainingDesktopPoint(cursorDesktop, osMonitors.value);
     const nextScale = cursorMon?.scale ?? 1;
     const moved: WorldElement[] = [];
@@ -539,9 +637,10 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
   }
 
   function endCrossMonitorMove() {
+    lastKnownGlobalCursor = null;
     if (activeMoveUnits.length === 0) return;
     activeMoveUnits = [];
-    activeMoveGlobalOrigin = null;
+    activeMoveOriginDesktop = null;
     options.onPersistScene();
     options.onSyncOverlayHitRegions();
     scheduleWorldStateBroadcast();
@@ -561,6 +660,7 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
   }
 
   function syncMultiMonitorState() {
+    options.onBeforeDockModeSwitch?.();
     if (multiMonitorOverlayActive.value) {
       convertAllElementCoordsToDesktop();
       recoverOffScreenElements();
@@ -577,14 +677,6 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
   async function init() {
     if (options.platform !== 'tauri') return;
     window.addEventListener('penpaanywhere-md3-updated', onMd3Updated);
-
-    const monitors = await getOsMonitors();
-    osMonitors.value = monitors;
-    if (multiMonitorEnabled.value) {
-      const latest = await setOsMultiMonitorEnabled(true);
-      if (latest.length > 0) osMonitors.value = latest;
-    }
-    activeCursorMonitorId.value = mainMonitor.value?.id ?? null;
 
     try {
       const { listen } = await import('@tauri-apps/api/event');
@@ -639,8 +731,25 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
           }
         }),
       );
+      unlisteners.push(
+        await curWin.listen<string>('surface-drag-ended', (ev) => {
+          if (typeof ev.payload === 'string' && ev.payload) {
+            surfaceDragEndedSubsByLabel.get(ev.payload)?.emit();
+          }
+        }),
+      );
     } catch (err) {
       console.warn('[PenpaAnywhere] Failed to register multi-monitor listeners:', err);
+    }
+
+    const monitors = await getOsMonitors();
+    osMonitors.value = monitors;
+    if (multiMonitorEnabled.value) {
+      const latest = await setOsMultiMonitorEnabled(true);
+      if (latest.length > 0) osMonitors.value = latest;
+    }
+    if (!activeCursorMonitorId.value) {
+      activeCursorMonitorId.value = mainMonitor.value?.id ?? null;
     }
 
     syncMultiMonitorState();
@@ -702,6 +811,7 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
     sharedHost,
     setBarInteractionLocked,
     getMonitorById,
+    getSpawnViewport,
     getBarPositionForMonitor,
     saveBarPositionForMonitor,
     toCanonicalDip,

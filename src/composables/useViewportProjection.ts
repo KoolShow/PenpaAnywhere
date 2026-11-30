@@ -18,6 +18,8 @@ export interface UseViewportProjectionOptions {
   activeLayerTargets: Ref<SelectableTarget[]>;
   selectedTargets: Ref<SelectableTarget[]>;
   hiddenAttachedTargetIds: Ref<ReadonlySet<string>>;
+  activeDraggingElementIds?: Ref<ReadonlySet<string>>;
+  toolbarHiddenTargetIds?: Ref<ReadonlySet<string>>;
   isDesktopCoordSpace: Ref<boolean>;
   monitor: Ref<MonitorDescriptor | null>;
   monitors: Ref<ReadonlyArray<MonitorDescriptor>>;
@@ -77,9 +79,12 @@ export function useViewportProjection(options: UseViewportProjectionOptions) {
     const mon = options.monitor.value;
     const useDesktop = options.isDesktopCoordSpace.value && !!mon;
     const margin = useDesktop ? 180 * Math.max(0.5, mon!.scale) : 0;
+    const draggingIds = options.activeDraggingElementIds?.value;
     return options.elements.value
       .filter((el) => {
         if (!isElementEffectivelyVisible(el)) return false;
+        // Never unmount an actively dragged element mid-drag when crossing a monitor seam.
+        if (draggingIds?.has(el.id)) return true;
         if (useDesktop && mon) {
           return quadIntersectsMonitor(el.corners, mon, margin);
         }
@@ -150,9 +155,12 @@ export function useViewportProjection(options: UseViewportProjectionOptions) {
     for (const target of candidates) {
       if (selectedIds.has(target.id)) continue;
       if (isTargetTemporarilyHidden(target.id)) continue;
+      const isToolbarHidden =
+        !target.visible &&
+        (!options.toolbarHiddenTargetIds || options.toolbarHiddenTargetIds.value.has(target.id));
       const isSpecial =
         target.locked ||
-        !target.visible ||
+        isToolbarHidden ||
         (target.kind !== 'group' && isElementPassThrough(target)) ||
         (target.kind === 'group' && target.passThrough);
       if (!isSpecial) continue;
