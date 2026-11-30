@@ -3,7 +3,12 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { setAndroidKeyboardFocusable, type RuntimePlatform } from '../core/platform';
 import type { WorkspaceMode } from '../core/world';
 import { canDeleteSingleTarget, type SelectableTarget } from '../core/canvasItems';
-import { loadPersistedState, patchPersistedState, type ButtonDisplayMode, type PersistedBarState } from '../core/storage';
+import {
+  loadPersistedState,
+  patchPersistedState,
+  type ButtonDisplayMode,
+  type PersistedBarState,
+} from '../core/storage';
 import type { UnavailableReasonKey } from '../core/unavailable';
 import { safeAreaInsets } from '../core/safeArea';
 import { currentLocale, formatMessage, messages } from '../core/i18n';
@@ -179,11 +184,44 @@ const displayElements = computed(() =>
 const layersPanelOpen = computed(
   () => !compact.value && props.fullCanvasEnabled && props.layersVisible,
 );
+const layersDomMounted = ref(layersPanelOpen.value);
+const layersAnimOpen = ref(layersPanelOpen.value);
+let layersAnimTimer = 0;
+
+function cancelLayersAnimTimer() {
+  if (layersAnimTimer) {
+    window.clearTimeout(layersAnimTimer);
+    layersAnimTimer = 0;
+  }
+}
+
+const canShowExit = computed(
+  () => props.platform === 'tauri' || props.platform === 'android-overlay' || props.platform === 'android-app',
+);
 
 watch(layersPanelOpen, (open) => {
-  if (!open) {
+  cancelLayersAnimTimer();
+  if (open) {
+    layersDomMounted.value = true;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (layersPanelOpen.value) {
+          layersAnimOpen.value = true;
+          clampBarToViewport();
+        }
+      });
+    });
+  } else {
+    layersAnimOpen.value = false;
     cancelRename();
     finishLayerDrag(false);
+    layersAnimTimer = window.setTimeout(() => {
+      layersAnimTimer = 0;
+      if (!layersPanelOpen.value) {
+        layersDomMounted.value = false;
+        requestAnimationFrame(clampBarToViewport);
+      }
+    }, 220);
   }
 });
 
@@ -294,6 +332,7 @@ function clampBarToViewport() {
   pos.value.x = Math.max(minX, Math.min(maxX, pos.value.x));
   pos.value.y = Math.max(minY, Math.min(maxY, pos.value.y));
   reportBounds();
+  void nextTick(reportBounds);
 }
 
 function reportBounds() {
@@ -301,7 +340,7 @@ function reportBounds() {
   const row = barRowEl.value;
   barRowScrollable.value = !!row && row.scrollWidth > row.clientWidth + 1;
   const r = barEl.value.getBoundingClientRect();
-  emit('bounds-change', { x: r.left, y: r.top, w: r.width, h: r.height });
+  emit('bounds-change', { x: pos.value.x, y: pos.value.y, w: r.width, h: r.height });
 }
 
 function onBarRowWheel(e: WheelEvent) {
@@ -556,7 +595,11 @@ watch(
 );
 
 watch(
-  [() => props.backdropMode, () => props.layersVisible, () => props.elements.length],
+  [
+    () => props.backdropMode,
+    () => props.layersVisible,
+    () => props.elements.length,
+  ],
   () => {
     requestAnimationFrame(clampBarToViewport);
   },
@@ -579,6 +622,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  cancelLayersAnimTimer();
   finishBarDrag(false);
   finishLayerDrag(false);
   emit('bar-interaction-lock', false);
@@ -618,7 +662,6 @@ onBeforeUnmount(() => {
         <MdIcon name="drag_indicator" :size="16" />
       </span>
 
-      <!-- Left section (collapses when compact): Mode switcher, Add, Layers, Divider -->
       <div class="ac-anim-slot" :class="{ closed: compact }" :inert="compact">
         <div class="ac-anim-inner">
           <div class="ac-segmented" role="group" :aria-label="messages.bar.backdropGroupAria">
@@ -644,7 +687,6 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- Layers toggle (includes inline Add actions; hidden in simple Overlay mode) -->
           <MdActionBtn
             v-if="fullCanvasEnabled"
             class="ac-gap-left"
@@ -657,15 +699,12 @@ onBeforeUnmount(() => {
             :aria-expanded="layersVisible"
             @click="handleToggleLayers"
           />
-
-          <span class="ac-sep" aria-hidden="true" />
         </div>
       </div>
 
-      <!-- Right divider section starts with Window Pin (ALWAYS visible even when collapsed!) -->
       <MdActionBtn
         v-if="canPinWindow"
-        :class="{ 'ac-gap-left': compact }"
+        class="ac-gap-left"
         icon="keep"
         :label="messages.bar.pin"
         :title="messages.bar.pinTitle"
@@ -675,11 +714,10 @@ onBeforeUnmount(() => {
         @click="emit('update:alwaysOnTop', !alwaysOnTop)"
       />
 
-      <!-- Right-side collapsible triggers: Settings & Exit -->
       <div class="ac-anim-slot" :class="{ closed: compact }" :inert="compact">
         <div class="ac-anim-inner">
           <MdActionBtn
-            :class="{ 'ac-gap-left': canPinWindow }"
+            class="ac-gap-left"
             icon="settings"
             :label="messages.bar.settings"
             :title="messages.bar.settingsTitle"
@@ -689,7 +727,7 @@ onBeforeUnmount(() => {
           />
 
           <MdActionBtn
-            v-if="platform === 'tauri' || platform === 'android-overlay' || platform === 'android-app'"
+            v-if="canShowExit"
             class="ac-gap-left"
             icon="logout"
             :label="messages.bar.exit"
@@ -716,9 +754,13 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Pure-DOM MD3 inline expandable Layers drawer (with merged Add strip at top) -->
-    <div class="ac-popover-wrap" :class="{ open: layersPanelOpen }">
+    <div
+      v-if="layersDomMounted"
+      class="ac-popover-wrap"
+      :class="{ open: layersAnimOpen }"
+      :inert="!layersAnimOpen"
+    >
       <div class="ac-popover-inner">
-        <template v-if="layersPanelOpen">
           <div class="ac-layers-add-row">
             <MdActionBtn
               icon="grid_on"
@@ -935,7 +977,6 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
           </div>
-        </template>
       </div>
     </div>
   </nav>
@@ -1038,16 +1079,6 @@ onBeforeUnmount(() => {
   margin-left: 5px;
 }
 
-.ac-sep {
-  display: inline-block;
-  width: 1px;
-  height: 16px;
-  margin: 0 7px;
-  background: var(--md-sys-color-outline-variant);
-  opacity: 0.9;
-  flex-shrink: 0;
-}
-
 .ac-brand {
   display: inline-flex;
   align-items: center;
@@ -1067,40 +1098,66 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: stretch;
   height: 30px;
-  border-radius: 999px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface-container-high);
+  border-radius: 9999px;
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent;
   overflow: hidden;
   flex-shrink: 0;
 }
 
 .ac-seg-btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 100%;
   padding: 0 10px;
   border: none;
-  border-right: 1px solid var(--md-sys-color-outline-variant);
+  border-right: 1px solid var(--md-sys-color-outline);
   background: transparent;
-  color: var(--md-sys-color-on-surface-variant);
+  color: var(--md-sys-color-on-surface);
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background-color 0.15s cubic-bezier(0.2, 0, 0, 1), color 0.15s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-seg-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-seg-btn:first-child {
+  border-radius: 9999px 0 0 9999px;
 }
 
 .ac-seg-btn:last-child {
   border-right: none;
+  border-radius: 0 9999px 9999px 0;
 }
 
-@media (hover: hover) {
-  .ac-seg-btn:hover {
-    background: var(--md-sys-color-surface-container-highest);
-    color: var(--md-sys-color-on-surface);
+.ac-seg-btn:only-child {
+  border-radius: 9999px;
+}
+
+@media (any-hover: hover) {
+  .ac-seg-btn:hover::before {
+    opacity: 0.08;
   }
+}
+
+.ac-seg-btn:focus-visible::before,
+.ac-seg-btn:active::before {
+  opacity: 0.12;
 }
 
 .ac-seg-btn.active {
@@ -1112,13 +1169,6 @@ onBeforeUnmount(() => {
 .ac-seg-btn.unavailable {
   opacity: 0.45;
   cursor: help;
-}
-
-.ac-seg-btn:focus-visible {
-  outline: 2px solid var(--md-sys-color-primary);
-  outline-offset: -2px;
-  position: relative;
-  z-index: 1;
 }
 
 .ac-popover-wrap {

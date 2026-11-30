@@ -5,8 +5,8 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-button:focus:not(:focus-visible),
-[role="button"]:focus:not(:focus-visible) {
+button:focus,
+[role="button"]:focus {
   outline: none;
 }
 
@@ -14,6 +14,24 @@ button:focus-visible,
 [role="button"]:focus-visible {
   outline: 2px solid var(--md-sys-color-primary);
   outline-offset: 2px;
+}
+
+.ac-seg-btn:focus-visible,
+.ac-lang-seg-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
+  position: relative;
+  z-index: 1;
+}
+
+.ac-control-bar button:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -2px;
+}
+
+.ac-control-bar .ac-seg-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
 }
 
 button,
@@ -67,45 +85,68 @@ body,
   isolation: isolate;
 }
 
-/* Toggle button (切换式): full-pill with subtle outline, turns primary-container when active */
+/* Material Web MD3 Button System: full-pill shape + ::before state layer (8% hover, 12% focus/pressed) */
 .ac-btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   height: 30px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface-container-high);
-  color: var(--md-sys-color-on-surface-variant);
+  padding: 0 12px;
+  border-radius: 9999px;
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.08s ease;
+  transition:
+    background-color 0.16s cubic-bezier(0.2, 0, 0, 1),
+    border-color 0.16s cubic-bezier(0.2, 0, 0, 1),
+    color 0.16s cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 0.16s cubic-bezier(0.2, 0, 0, 1);
 }
 
-@media (hover: hover) {
-  .ac-btn:not(:disabled):hover {
-    background: var(--md-sys-color-surface-container-highest);
-    border-color: var(--md-sys-color-outline);
-    color: var(--md-sys-color-on-surface);
+.ac-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (any-hover: hover) {
+  .ac-btn:not(:disabled):not(.unavailable):hover::before {
+    opacity: 0.08;
   }
+}
+
+.ac-btn:not(:disabled):not(.unavailable):focus-visible::before {
+  opacity: 0.12;
+}
+
+.ac-btn:not(:disabled):not(.unavailable):active::before {
+  opacity: 0.12;
 }
 
 .ac-btn.active {
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
-  border-color: var(--md-sys-color-primary);
+  border-color: transparent;
   font-weight: 600;
 }
 
 .ac-btn.danger {
   background: var(--md-sys-color-error-container);
   color: var(--md-sys-color-on-error-container);
-  border-color: var(--md-sys-color-error);
+  border-color: transparent;
 }
 
 .ac-btn.tonal {
@@ -114,96 +155,111 @@ body,
   border-color: transparent;
 }
 
-/* Trigger / Action button (触发式): borderless rounded-rect with tactile press feedback */
+/* Trigger / Action button (MD3 Elevated / Tonal full-pill with elevation on hover) */
 .ac-btn.action {
-  border-radius: 10px;
+  border-radius: 9999px;
   border-color: transparent;
-  background: var(--md-sys-color-surface-container-highest);
+  background: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
 }
 
-@media (hover: hover) {
-  .ac-btn.action:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, var(--md-sys-color-surface-container-highest));
-    border-color: transparent;
+@media (any-hover: hover) {
+  .ac-btn.action:not(:disabled):not(.unavailable):hover,
+  .ac-btn.primary:not(:disabled):not(.unavailable):hover,
+  .ac-btn.active:not(:disabled):not(.unavailable):hover,
+  .ac-btn.tonal:not(:disabled):not(.unavailable):hover,
+  .ac-btn.danger:not(:disabled):not(.unavailable):hover {
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.3),
+      0 1px 3px 1px rgba(0, 0, 0, 0.15);
   }
 }
 
-.ac-btn.action:not(:disabled):active {
-  transform: scale(0.96);
+.ac-btn.action:not(:disabled):not(.unavailable):active,
+.ac-btn.primary:not(:disabled):not(.unavailable):active,
+.ac-btn.active:not(:disabled):not(.unavailable):active,
+.ac-btn.tonal:not(:disabled):not(.unavailable):active,
+.ac-btn.danger:not(:disabled):not(.unavailable):active {
+  box-shadow: none;
 }
 
-.ac-btn.action.primary {
+/* MD3 Filled Button */
+.ac-btn.action.primary,
+.ac-btn.primary {
   background: var(--md-sys-color-primary);
   color: var(--md-sys-color-on-primary);
+  border-color: transparent;
   font-weight: 600;
+  box-shadow: none;
 }
 
-@media (hover: hover) {
-  .ac-btn.action.primary:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-on-primary) 10%, var(--md-sys-color-primary));
-  }
-}
-
+/* MD3 Filled Tonal Button */
 .ac-btn.action.tonal {
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
+  box-shadow: none;
 }
 
-@media (hover: hover) {
-  .ac-btn.action.tonal:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-on-secondary-container) 12%, var(--md-sys-color-secondary-container));
-  }
-}
-
+/* MD3 Error Container Button */
 .ac-btn.action.danger {
   background: var(--md-sys-color-error-container);
   color: var(--md-sys-color-on-error-container);
   border-color: transparent;
+  box-shadow: none;
 }
 
-@media (hover: hover) {
-  .ac-btn.action.danger:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-on-error-container) 12%, var(--md-sys-color-error-container));
-  }
-}
-
-.ac-btn:disabled {
-  opacity: 0.38;
+.ac-btn:disabled,
+.ac-btn.action:disabled,
+.ac-btn.action.primary:disabled,
+.ac-btn.action.tonal:disabled,
+.ac-btn.action.danger:disabled,
+.ac-btn.primary:disabled,
+.ac-btn.tonal:disabled,
+.ac-btn.danger:disabled,
+.ac-btn.active:disabled {
+  background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent);
+  color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent);
+  border-color: transparent;
+  box-shadow: none;
+  opacity: 1;
   cursor: not-allowed;
 }
 
 .ac-btn.has-icon {
   gap: 5px;
-  padding-left: 9px;
+  padding-left: 10px;
 }
 
 .ac-btn.sm {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 11px;
   font-size: 11px;
 }
 
 .ac-btn.sm.has-icon {
   gap: 4px;
-  padding-left: 7px;
+  padding-left: 8px;
 }
 
 .ac-btn.xs {
   height: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   font-size: 11px;
 }
 
 .ac-btn.xs.has-icon {
   gap: 4px;
-  padding-left: 6px;
+  padding-left: 7px;
 }
 
-.ac-btn.unavailable {
+.ac-btn.unavailable,
+.ac-btn.action.unavailable,
+.ac-btn.action.danger.unavailable {
   opacity: 0.48;
   border-style: dashed;
   border-color: var(--md-sys-color-outline-variant);
+  box-shadow: none;
   cursor: help;
 }
 
@@ -223,21 +279,34 @@ body,
   border-color: var(--md-sys-color-primary);
 }
 
-/* Material Design 3 Standard Icon Button (circular, transparent resting background) */
+/* Material Web MD3 Standard Icon Button (circular, ::before state layer 8% hover / 12% focus & pressed) */
 .ac-icon-btn {
+  position: relative;
+  overflow: hidden;
   width: 30px;
   height: 30px;
   padding: 0;
   flex-shrink: 0;
   border: none;
-  border-radius: 999px;
+  border-radius: 9999px;
   background: transparent;
   color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.15s ease, color 0.15s ease, transform 0.08s ease, opacity 0.12s ease;
+  transition: background-color 0.15s cubic-bezier(0.2, 0, 0, 1), color 0.15s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-icon-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s cubic-bezier(0.2, 0, 0, 1);
 }
 
 .ac-icon-btn.sm {
@@ -250,15 +319,18 @@ body,
   height: 24px;
 }
 
-@media (hover: hover) {
-  .ac-icon-btn:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
-    color: var(--md-sys-color-on-surface);
+@media (any-hover: hover) {
+  .ac-icon-btn:not(:disabled):hover::before {
+    opacity: 0.08;
   }
 }
 
-.ac-icon-btn:not(:disabled):active {
-  transform: scale(0.92);
+.ac-icon-btn:not(:disabled):focus-visible::before {
+  opacity: 0.12;
+}
+
+.ac-icon-btn:not(:disabled):active::before {
+  opacity: 0.12;
 }
 
 .ac-icon-btn.active {
@@ -266,22 +338,8 @@ body,
   color: var(--md-sys-color-on-primary-container);
 }
 
-@media (hover: hover) {
-  .ac-icon-btn.active:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-on-primary-container) 10%, var(--md-sys-color-primary-container));
-    color: var(--md-sys-color-on-primary-container);
-  }
-}
-
 .ac-icon-btn.danger {
   color: var(--md-sys-color-error);
-}
-
-@media (hover: hover) {
-  .ac-icon-btn.danger:not(:disabled):hover {
-    background: color-mix(in srgb, var(--md-sys-color-error) 14%, transparent);
-    color: var(--md-sys-color-error);
-  }
 }
 
 .ac-icon-btn.danger.active {
@@ -289,8 +347,13 @@ body,
   color: var(--md-sys-color-on-error-container);
 }
 
-.ac-icon-btn:disabled {
-  opacity: 0.32;
+.ac-icon-btn:disabled,
+.ac-icon-btn.active:disabled,
+.ac-icon-btn.danger:disabled,
+.ac-icon-btn.danger.active:disabled {
+  background: transparent;
+  color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent);
+  opacity: 1;
   cursor: not-allowed;
 }
 
@@ -331,7 +394,23 @@ body,
     transform 0.18s cubic-bezier(0.2, 0, 0, 1),
     width 0.16s cubic-bezier(0.2, 0, 0, 1),
     height 0.16s cubic-bezier(0.2, 0, 0, 1),
-    background-color 0.18s cubic-bezier(0.2, 0, 0, 1);
+    background-color 0.18s cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 0.15s ease;
+}
+
+@media (any-hover: hover) {
+  .ac-md3-switch-sm:not(:disabled):not(.unavailable):hover .ac-md3-switch-sm-thumb {
+    background: var(--md-sys-color-on-surface-variant);
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
+  }
+}
+
+.ac-md3-switch-sm:not(:disabled):not(.unavailable):active .ac-md3-switch-sm-thumb {
+  width: 15px;
+  height: 15px;
+  transform: translateX(-2px);
+  background: var(--md-sys-color-on-surface-variant);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
 }
 
 .ac-md3-switch-sm.checked {
@@ -345,4 +424,19 @@ body,
   transform: translateX(14px);
   background: var(--md-sys-color-on-primary);
   color: var(--md-sys-color-on-primary-container);
+}
+
+@media (any-hover: hover) {
+  .ac-md3-switch-sm.checked:not(:disabled):not(.unavailable):hover .ac-md3-switch-sm-thumb {
+    background: var(--md-sys-color-primary-container);
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent);
+  }
+}
+
+.ac-md3-switch-sm.checked:not(:disabled):not(.unavailable):active .ac-md3-switch-sm-thumb {
+  width: 16px;
+  height: 16px;
+  transform: translateX(13px);
+  background: var(--md-sys-color-primary-container);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent);
 }

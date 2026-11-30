@@ -31,7 +31,7 @@ const panelEl = ref<HTMLElement | null>(null);
 const frozenScale = ref(clampScale(props.globalScale));
 const initSafe = safeAreaInsets.value;
 const pos = ref({
-  x: Math.max(initSafe.left + 16, Math.round(((window.innerWidth || 1280) - 340 * frozenScale.value) * 0.5)),
+  x: Math.max(initSafe.left + 16, Math.round(((window.innerWidth || 1280) - 380 * frozenScale.value) * 0.5)),
   y: initSafe.top + 88,
 });
 let userPositioned = false;
@@ -45,15 +45,15 @@ const panelStyle = computed(() => ({
   top: `${pos.value.y}px`,
   transform: `scale(${frozenScale.value})`,
   transformOrigin: 'top left',
-  width: `min(340px, calc((100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 24px) / ${frozenScale.value}))`,
+  width: `min(380px, calc((100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 24px) / ${frozenScale.value}))`,
   maxHeight: `calc((100vh - var(--ac-safe-top, 0px) - var(--ac-safe-bottom, 0px) - 24px) / ${frozenScale.value})`,
 }));
 
 function getPanelBounds(): { w: number; h: number } {
   const r = panelEl.value?.getBoundingClientRect();
   return {
-    w: r && r.width > 1 ? r.width : 340 * frozenScale.value,
-    h: r && r.height > 1 ? r.height : 220 * frozenScale.value,
+    w: r && r.width > 1 ? r.width : 380 * frozenScale.value,
+    h: r && r.height > 1 ? r.height : 240 * frozenScale.value,
   };
 }
 
@@ -63,7 +63,7 @@ function emitBounds() {
     return;
   }
   const r = panelEl.value.getBoundingClientRect();
-  emit('bounds-change', { x: r.left, y: r.top, w: r.width, h: r.height });
+  emit('bounds-change', { x: pos.value.x, y: pos.value.y, w: r.width, h: r.height });
 }
 
 function clampPosition() {
@@ -282,8 +282,8 @@ onBeforeUnmount(() => {
 
     <div class="ac-sw-body">
       <div class="ac-sw-readout-row">
-        <span>{{ frozenPercentLabel }}</span>
-        <MdIcon class="ac-sw-arrow" name="arrow_forward" :size="28" />
+        <span class="ac-sw-frozen-val">{{ frozenPercentLabel }}</span>
+        <MdIcon class="ac-sw-arrow" name="arrow_forward" :size="24" />
         <span class="ac-sw-current-val" :style="{ fontSize: `${globalScale / frozenScale}em` }">
           {{ currentPercentLabel }}
         </span>
@@ -385,7 +385,6 @@ onBeforeUnmount(() => {
 }
 
 .ac-sw-body {
-  container-type: inline-size;
   padding: 12px 14px 14px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -395,19 +394,28 @@ onBeforeUnmount(() => {
 }
 
 .ac-sw-readout-row {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  display: flex;
   align-items: center;
-  gap: 8px;
-  width: max-content;
-  max-width: 100%;
-  align-self: center;
-  font-size: clamp(24px, 11cqi, 40px);
+  justify-content: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 76px;
+  padding: 6px 8px;
+  box-sizing: border-box;
+  font-size: 24px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
-  line-height: 1.1;
+  line-height: 1;
   color: var(--md-sys-color-on-surface-variant);
-  text-align: end;
+}
+
+.ac-sw-frozen-val {
+  flex: 0 0 auto;
+  text-align: center;
+}
+
+.ac-sw-arrow {
+  flex: 0 0 auto;
 }
 
 .ac-sw-arrow :deep(path) {
@@ -418,9 +426,11 @@ onBeforeUnmount(() => {
 }
 
 .ac-sw-current-val {
-  min-inline-size: 4ch;
+  flex: 0 0 auto;
+  min-inline-size: 3.6ch;
   color: var(--md-sys-color-primary);
-  text-align: start;
+  text-align: center;
+  line-height: 1;
 }
 
 .ac-sw-slider-wrap {

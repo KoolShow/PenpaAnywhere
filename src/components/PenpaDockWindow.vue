@@ -556,6 +556,7 @@ function startMove(e: PointerEvent) {
   if ((e.target as HTMLElement).closest('button, input, .ac-md-slider')) return;
   if (e.button !== 0 && e.pointerType === 'mouse') return;
   if (dragMode) finishDockDrag(false);
+  cancelNativeCollapseAnim(true);
   dragMode = 'move';
   dragPointerId = e.pointerId;
   dragPointerType = e.pointerType || 'mouse';
@@ -576,6 +577,7 @@ function startResize(e: PointerEvent) {
   e.preventDefault();
   e.stopPropagation();
   if (dragMode) finishDockDrag(false);
+  cancelNativeCollapseAnim(true);
   dragMode = 'resize';
   dragPointerId = e.pointerId;
   isInteracting.value = true;
@@ -656,15 +658,63 @@ function onWindowDockBlur() {
   }, 0);
 }
 
+const nativeAnimSize = ref<{ w: number; h: number } | null>(null);
+let nativeCollapseTimer = 0;
+let nativeCollapseCleanupTimer = 0;
+
+function cancelNativeCollapseAnim(clearSize = false) {
+  if (nativeCollapseTimer) {
+    window.clearTimeout(nativeCollapseTimer);
+    nativeCollapseTimer = 0;
+  }
+  if (nativeCollapseCleanupTimer) {
+    window.clearTimeout(nativeCollapseCleanupTimer);
+    nativeCollapseCleanupTimer = 0;
+  }
+  if (clearSize) {
+    nativeAnimSize.value = null;
+  }
+}
+
 function toggleCollapsed() {
   collapsed.value = !collapsed.value;
   if (collapsed.value) closeRenderBarMenus();
   if (props.nativeWindowMode) {
-    emit(
-      'native-resize-to',
-      (collapsed.value ? collapsedW.value : size.value.w) + 8,
-      (collapsed.value ? collapsedH.value : size.value.h) + 8,
-    );
+    cancelNativeCollapseAnim();
+    if (collapsed.value) {
+      nativeAnimSize.value = { w: size.value.w, h: size.value.h };
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (collapsed.value) {
+            nativeAnimSize.value = { w: collapsedW.value, h: collapsedH.value };
+          }
+        });
+      });
+      nativeCollapseTimer = window.setTimeout(() => {
+        nativeCollapseTimer = 0;
+        if (collapsed.value) {
+          emit('native-resize-to', collapsedW.value + 8, collapsedH.value + 8);
+          nativeCollapseCleanupTimer = window.setTimeout(() => {
+            nativeCollapseCleanupTimer = 0;
+            if (collapsed.value) nativeAnimSize.value = null;
+          }, 80);
+        }
+      }, 280);
+    } else {
+      nativeAnimSize.value = { w: collapsedW.value, h: collapsedH.value };
+      emit('native-resize-to', size.value.w + 8, size.value.h + 8);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!collapsed.value) {
+            nativeAnimSize.value = { w: size.value.w, h: size.value.h };
+          }
+        });
+      });
+      nativeCollapseTimer = window.setTimeout(() => {
+        nativeCollapseTimer = 0;
+        if (!collapsed.value) nativeAnimSize.value = null;
+      }, 300);
+    }
   } else {
     clampPosition(false);
   }
@@ -729,6 +779,7 @@ watch(
 watch(
   () => props.visible,
   (vis) => {
+    cancelNativeCollapseAnim(true);
     if (!vis) {
       dockHovered.value = false;
       closeRenderBarMenus();
@@ -738,6 +789,7 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  cancelNativeCollapseAnim();
   finishDockDrag(false);
   cancelHoverClose();
   emit('bounds-change', { x: -100, y: -100, w: 0, h: 0 });
@@ -754,6 +806,7 @@ onBeforeUnmount(() => {
 });
 
 function restoreForWorkspace() {
+  cancelNativeCollapseAnim(true);
   collapsed.value = false;
   closeRenderBarMenus();
   if (props.nativeWindowMode) {
@@ -779,17 +832,27 @@ defineExpose({
   <section
     ref="dockEl"
     class="ac-dock"
-    :class="{ collapsed, hidden: !visible, animating: !isInteracting && !nativeWindowMode, focused: isFocusedDock, 'linked-highlight': linkedHighlight }"
+    :class="{ collapsed, hidden: !visible, animating: !isInteracting, focused: isFocusedDock, 'linked-highlight': linkedHighlight }"
+    :inert="!visible"
     :data-grid-id="gridId"
     :style="
       nativeWindowMode
-        ? {
-            inset: '4px',
-            width: 'auto',
-            height: 'auto',
-            opacity: effectiveDockOpacity,
-            zIndex: dockZIndex,
-          }
+        ? nativeAnimSize
+          ? {
+              left: '4px',
+              top: '4px',
+              width: `${nativeAnimSize.w}px`,
+              height: `${nativeAnimSize.h}px`,
+              opacity: effectiveDockOpacity,
+              zIndex: dockZIndex,
+            }
+          : {
+              inset: '4px',
+              width: 'auto',
+              height: 'auto',
+              opacity: effectiveDockOpacity,
+              zIndex: dockZIndex,
+            }
         : {
             left: `${pos.x}px`,
             top: `${pos.y}px`,
@@ -988,6 +1051,8 @@ defineExpose({
   border: 1px solid var(--md-sys-color-outline-variant);
   box-shadow: 0 12px 36px rgba(0, 0, 0, 0.52);
   pointer-events: auto;
+  transform: scale(1);
+  transform-origin: center top;
 }
 
 .ac-dock.focused {
@@ -1003,13 +1068,16 @@ defineExpose({
   transition:
     width 0.24s cubic-bezier(0.2, 0, 0, 1),
     height 0.24s cubic-bezier(0.2, 0, 0, 1),
-    opacity 0.2s cubic-bezier(0.2, 0, 0, 1);
+    opacity 0.2s cubic-bezier(0.2, 0, 0, 1),
+    transform 0.22s cubic-bezier(0.2, 0, 0, 1),
+    visibility 0.22s linear;
 }
 
 .ac-dock.hidden {
+  opacity: 0 !important;
+  transform: scale(0.94);
   visibility: hidden;
   pointer-events: none;
-  left: -9999px !important;
 }
 
 .ac-dock-header {
