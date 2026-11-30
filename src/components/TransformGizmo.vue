@@ -38,7 +38,7 @@ import {
   type ActiveQuadDrag,
 } from '../core/transformGeometry';
 import type { GridBoundsNormalized } from '../core/penpaBridge';
-import type { ButtonDisplayMode } from '../core/storage';
+import type { ButtonDisplayMode, ElementToolbarItemId } from '../core/storage';
 import {
   viewportToWorld,
   worldQuadToViewport,
@@ -46,7 +46,7 @@ import {
 } from '../core/world';
 import { safeAreaInsets } from '../core/safeArea';
 import { formatMessage, messages } from '../core/i18n';
-import MdActionBtn from './MdActionBtn.vue';
+import ElementToolbar, { type ElementToolbarState } from './ElementToolbar.vue';
 import { beginGlobalDrag, endGlobalDrag, tryCapturePointer, tryReleasePointer } from '../core/dragGuard';
 
 interface ActiveCropDrag {
@@ -66,6 +66,8 @@ const props = defineProps<{
   showLayerOrderActions: boolean;
   allowDelete: boolean;
   buttonDisplayMode: ButtonDisplayMode;
+  elementToolbarOrder?: ElementToolbarItemId[];
+  elementToolbarCollapsedItems?: ElementToolbarItemId[];
   cropDraft: CropDraft | null;
   gridBounds?: GridBoundsNormalized;
   showSelectionToolbar?: boolean;
@@ -766,6 +768,82 @@ function handleToggleDock() {
   handleToggleDockFor(singleTarget.value);
 }
 
+const primaryToolbarState = computed<ElementToolbarState>(() => {
+  if (isMultiSelect.value || (singleTarget.value && isGroupTarget.value && !isLocked.value)) {
+    return {
+      mode: 'multi',
+      isMultiSelect: isMultiSelect.value,
+      showLayerOrder: props.showLayerOrderActions,
+      canBringFront: selectedSetCaps.value.canBringFront,
+      canSendBack: selectedSetCaps.value.canSendBack,
+      visible: true,
+      hasGrid: selectedSetCaps.value.hasGrid,
+      dockVisible: selectedSetCaps.value.anyDockVisible,
+      canAttach: Boolean(props.canAttachWindow),
+      attached: anySelectedTargetAttached.value,
+      attachTooltip: attachTooltipForIds(selectedTargetIds.value),
+      canLock: selectedSetCaps.value.canLock,
+      canDelete: selectedSetCaps.value.canDelete,
+    };
+  }
+  if (singleTarget.value && isLocked.value) {
+    return {
+      mode: 'locked',
+      locked: true,
+      visible: singleTarget.value.visible,
+      passThrough: singleTarget.value.passThrough,
+      hasGrid: targetHasGrid(singleTarget.value),
+      dockVisible: targetDockVisible(singleTarget.value),
+      canAttach: Boolean(props.canAttachWindow),
+      attached: Boolean(props.attachedTargets?.[singleTarget.value.id]),
+      attachTooltip: attachTooltipForIds([singleTarget.value.id]),
+    };
+  }
+  if (singleElement.value && isCropping.value && activeCropDraft.value) {
+    return {
+      mode: 'crop',
+      canCropGridMargins: singleElement.value.kind === 'grid' && Boolean(props.gridBounds),
+      isCropped: isItemCropped(activeCropDraft.value.crop),
+    };
+  }
+  if (singleElement.value) {
+    return {
+      mode: 'single',
+      quadMode: singleElement.value.quadMode,
+      showLayerOrder: props.showLayerOrderActions,
+      visible: true,
+      locked: false,
+      hasGrid: singleElement.value.kind === 'grid',
+      dockVisible: singleElement.value.kind === 'grid' ? singleElement.value.dockVisible : false,
+      canAttach: Boolean(props.canAttachWindow),
+      attached: Boolean(props.attachedTargets?.[singleElement.value.id]),
+      attachTooltip: attachTooltipForIds([singleElement.value.id]),
+      canDelete: canDeleteSingleTarget(singleElement.value, props.allowDelete),
+    };
+  }
+  return { mode: 'single' };
+});
+
+const hoverToolbarState = computed<ElementToolbarState>(() => {
+  const t = distinctHoveredTarget.value;
+  if (!t) return { mode: 'locked' };
+  return {
+    mode: 'locked',
+    locked: t.locked,
+    visible: t.visible,
+    passThrough: t.passThrough,
+    hasGrid: targetHasGrid(t),
+    dockVisible: targetDockVisible(t),
+    canAttach: Boolean(props.canAttachWindow),
+    attached: Boolean(props.attachedTargets?.[t.id]),
+    attachTooltip: attachTooltipForIds([t.id]),
+  };
+});
+
+function onToolbarOverflowChange() {
+  requestAnimationFrame(reportToolbarBounds);
+}
+
 function onModifierKeyChange(e: KeyboardEvent) {
   const changed = shiftPressed !== e.shiftKey || altPressed !== e.altKey;
   shiftPressed = e.shiftKey;
@@ -984,409 +1062,62 @@ onBeforeUnmount(() => {
     <div
       v-if="showSelectionToolbar !== false && (isMultiSelect || singleTarget) && floatingToolbarStyle"
       ref="toolbarEl"
-      class="ac-element-toolbar"
-      :class="{ 'locked-toolbar': !isMultiSelect && isLocked }"
+      class="ac-toolbar-anchor"
       :data-element-id="singleTarget ? singleTarget.id : 'multi'"
       :style="floatingToolbarStyle"
       @pointerdown.stop
     >
-      <div class="ac-toolbar-main">
-        <!-- State 0 & State 3 (Unified): Multi-Selection OR Unlocked Group share identical target-set logic -->
-        <template v-if="isMultiSelect || (singleTarget && isGroupTarget && !isLocked)">
-          <MdActionBtn
-            v-if="isMultiSelect"
-            icon="stack_group"
-            :label="messages.stage.group"
-            :title="messages.stage.groupTitle"
-            :mode="buttonDisplayMode"
-            variant="trigger"
-            tone="primary"
-            size="sm"
-            @click="emit('group-selected')"
-          />
-          <MdActionBtn
-            v-else-if="singleTarget"
-            icon="stack"
-            :label="messages.stage.ungroup"
-            :title="messages.stage.ungroupTitle"
-            :mode="buttonDisplayMode"
-            variant="trigger"
-            tone="tonal"
-            size="sm"
-            @click="emit('ungroup-target', singleTarget.id)"
-          />
-
-          <template v-if="showLayerOrderActions">
-            <MdActionBtn
-              v-if="selectedSetCaps.canBringFront"
-              icon="vertical_align_top"
-              :label="messages.stage.bringFront"
-              :mode="buttonDisplayMode"
-              variant="trigger"
-              size="sm"
-              @click="emit('bring-front', selectedTargetIds)"
-            />
-            <MdActionBtn
-              v-if="selectedSetCaps.canSendBack"
-              icon="vertical_align_bottom"
-              :label="messages.stage.sendBack"
-              :mode="buttonDisplayMode"
-              variant="trigger"
-              size="sm"
-              @click="emit('send-back', selectedTargetIds)"
-            />
-          </template>
-
-          <MdActionBtn
-            icon="visibility"
-            :label="messages.layers.hide"
-            :title="messages.layers.hide"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="false"
-            size="sm"
-            @click="emit('toggle-visible', selectedTargetIds)"
-          />
-
-          <MdActionBtn
-            v-if="selectedSetCaps.hasGrid"
-            icon="build"
-            :label="messages.bar.tools"
-            :title="messages.bar.toolsTitle"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="selectedSetCaps.anyDockVisible"
-            size="sm"
-            @click="emit('toggle-dock', selectedTargetIds)"
-          />
-
-          <MdActionBtn
-            icon="restart_alt"
-            :label="messages.stage.resetSize"
-            :title="messages.stage.resetSizeTitle"
-            :mode="buttonDisplayMode"
-            variant="trigger"
-            size="sm"
-            @click="emit('reset-size', selectedTargetIds)"
-          />
-
-          <MdActionBtn
-            v-if="canAttachWindow"
-            icon="anchor"
-            :label="messages.stage.attach"
-            :title="attachTooltipForIds(selectedTargetIds)"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="anySelectedTargetAttached"
-            size="sm"
-            @click="emit('toggle-attach', selectedTargetIds)"
-          />
-
-          <MdActionBtn
-            v-if="selectedSetCaps.canLock"
-            icon="lock_open"
-            :label="messages.stage.lock"
-            :title="messages.stage.lock"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            size="sm"
-            @click="emit('lock-element', selectedTargetIds)"
-          />
-
-          <MdActionBtn
-            v-if="selectedSetCaps.canDelete"
-            icon="delete"
-            :label="messages.stage.remove"
-            :mode="buttonDisplayMode"
-            variant="trigger"
-            tone="danger"
-            size="sm"
-            @click="emit('remove-element', selectedTargetIds)"
-          />
-        </template>
-
-        <!-- State 1: Locked (Element or Group) -> PassThrough + Show/Hide (+ Tools if has grid) + Unlock -->
-        <template v-else-if="singleTarget && isLocked">
-          <MdActionBtn
-            icon="do_not_touch"
-            :label="
-              singleTarget.visible && singleTarget.passThrough
-                ? messages.bar.passthroughOn
-                : messages.bar.passthroughOff
-            "
-            :title="messages.bar.passthroughTitle"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :tone="singleTarget.visible && singleTarget.passThrough ? 'danger' : 'default'"
-            :active="singleTarget.visible && singleTarget.passThrough"
-            :disabled="!singleTarget.visible"
-            size="sm"
-            @click="handleTogglePassThrough"
-          />
-          <MdActionBtn
-            :icon="singleTarget.visible ? 'visibility' : 'visibility_off'"
-            :label="singleTarget.visible ? messages.layers.hide : messages.layers.show"
-            :title="singleTarget.visible ? messages.layers.hide : messages.layers.show"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="!singleTarget.visible"
-            size="sm"
-            @click="handleToggleVisibleFor(singleTarget)"
-          />
-          <MdActionBtn
-            v-if="targetHasGrid(singleTarget)"
-            icon="build"
-            :label="messages.bar.tools"
-            :title="messages.bar.toolsTitle"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="targetDockVisible(singleTarget)"
-            size="sm"
-            @click="handleToggleDock"
-          />
-          <MdActionBtn
-            v-if="canAttachWindow"
-            icon="anchor"
-            :label="messages.stage.attach"
-            :title="attachTooltipForIds([singleTarget.id])"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="Boolean(attachedTargets?.[singleTarget.id])"
-            size="sm"
-            @click="emit('toggle-attach', [singleTarget.id])"
-          />
-          <MdActionBtn
-            icon="lock"
-            :label="messages.stage.unlock"
-            :title="messages.stage.unlock"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="true"
-            size="sm"
-            @click="handleToggleLock"
-          />
-        </template>
-
-        <!-- State 2: Cropping Preview (non-group elements only; text-only triggers without icons) -->
-        <template v-else-if="singleElement && isCropping && activeCropDraft">
-          <button
-            v-if="singleElement.kind === 'grid' && gridBounds"
-            type="button"
-            class="ac-btn action tonal"
-            @click="handleCropGridMargins"
-          >
-            {{ messages.stage.cropMargins }}
-          </button>
-          <button
-            v-if="isItemCropped(activeCropDraft.crop)"
-            type="button"
-            class="ac-btn action"
-            @click="handleResetCrop"
-          >
-            {{ messages.stage.resetCrop }}
-          </button>
-          <button type="button" class="ac-btn action" @click="emit('cancel-crop')">
-            {{ messages.stage.cropCancel }}
-          </button>
-          <button type="button" class="ac-btn action primary" @click="emit('commit-crop')">
-            {{ messages.stage.cropDone }}
-          </button>
-        </template>
-
-        <!-- State 4: Unlocked Single Element -> Rect|Free, Reset, Crop, Front, Back, Tools, Lock, Delete -->
-        <template v-else-if="singleElement">
-          <div
-            class="ac-segmented"
-            role="group"
-            :aria-label="messages.bar.geomGroupAria"
-            :title="messages.bar.quadModeTitle"
-          >
-            <button
-              type="button"
-              class="ac-seg-btn"
-              :class="{ active: singleElement.quadMode === 'rect' }"
-              :aria-pressed="singleElement.quadMode === 'rect'"
-              @click="emit('update-quad-mode', singleElement.id, 'rect')"
-            >
-              {{ messages.bar.quadRect }}
-            </button>
-            <button
-              type="button"
-              class="ac-seg-btn"
-              :class="{ active: singleElement.quadMode === 'free' }"
-              :aria-pressed="singleElement.quadMode === 'free'"
-              @click="emit('update-quad-mode', singleElement.id, 'free')"
-            >
-              {{ messages.bar.quadFree }}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            class="ac-btn action"
-            :title="messages.stage.resetSizeTitle"
-            @click="emit('reset-size', [singleElement.id])"
-          >
-            {{ messages.stage.resetSize }}
-          </button>
-
-          <MdActionBtn
-            icon="crop"
-            :label="messages.stage.crop"
-            :mode="buttonDisplayMode"
-            variant="trigger"
-            size="sm"
-            @click="emit('start-crop', singleElement.id)"
-          />
-
-          <template v-if="showLayerOrderActions">
-            <MdActionBtn
-              icon="vertical_align_top"
-              :label="messages.stage.bringFront"
-              :mode="buttonDisplayMode"
-              variant="trigger"
-              size="sm"
-              @click="emit('bring-front', [singleElement.id])"
-            />
-            <MdActionBtn
-              icon="vertical_align_bottom"
-              :label="messages.stage.sendBack"
-              :mode="buttonDisplayMode"
-              variant="trigger"
-              size="sm"
-              @click="emit('send-back', [singleElement.id])"
-            />
-          </template>
-
-          <MdActionBtn
-            icon="visibility"
-            :label="messages.layers.hide"
-            :title="messages.layers.hide"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="false"
-            size="sm"
-            @click="handleToggleVisibleFor(singleElement)"
-          />
-
-          <MdActionBtn
-            v-if="singleElement.kind === 'grid'"
-            icon="build"
-            :label="messages.bar.tools"
-            :title="messages.bar.toolsTitle"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="singleElement.dockVisible"
-            size="sm"
-            @click="handleToggleDock"
-          />
-
-          <MdActionBtn
-            v-if="canAttachWindow"
-            icon="anchor"
-            :label="messages.stage.attach"
-            :title="attachTooltipForIds([singleElement.id])"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            :active="Boolean(attachedTargets?.[singleElement.id])"
-            size="sm"
-            @click="emit('toggle-attach', [singleElement.id])"
-          />
-
-          <MdActionBtn
-            icon="lock_open"
-            :label="messages.stage.lock"
-            :title="messages.stage.lock"
-            :mode="buttonDisplayMode"
-            variant="toggle"
-            size="sm"
-            @click="handleToggleLock"
-          />
-
-          <MdActionBtn
-            v-if="canDeleteSingleTarget(singleElement, allowDelete)"
-            icon="delete"
-            :label="messages.stage.remove"
-            :mode="buttonDisplayMode"
-            variant="trigger"
-            tone="danger"
-            size="sm"
-            @click="emit('remove-element', [singleElement.id])"
-          />
-        </template>
-      </div>
+      <ElementToolbar
+        :state="primaryToolbarState"
+        :button-display-mode="buttonDisplayMode"
+        :item-order="elementToolbarOrder"
+        :collapsed-items="elementToolbarCollapsedItems"
+        :locked-toolbar="!isMultiSelect && isLocked"
+        :target-key="isMultiSelect ? selectedTargetIds.join(',') : (singleTarget?.id ?? '')"
+        @update-quad-mode="singleElement && emit('update-quad-mode', singleElement.id, $event)"
+        @group="emit('group-selected')"
+        @ungroup="singleTarget && emit('ungroup-target', singleTarget.id)"
+        @reset-size="emit('reset-size', isMultiSelect || isGroupTarget ? selectedTargetIds : (singleElement ? [singleElement.id] : []))"
+        @start-crop="singleElement && emit('start-crop', singleElement.id)"
+        @crop-grid-margins="handleCropGridMargins"
+        @reset-crop="handleResetCrop"
+        @cancel-crop="emit('cancel-crop')"
+        @commit-crop="emit('commit-crop')"
+        @bring-front="emit('bring-front', isMultiSelect || isGroupTarget ? selectedTargetIds : (singleElement ? [singleElement.id] : []))"
+        @send-back="emit('send-back', isMultiSelect || isGroupTarget ? selectedTargetIds : (singleElement ? [singleElement.id] : []))"
+        @toggle-passthrough="handleTogglePassThrough"
+        @toggle-visible="isMultiSelect || (singleTarget && isGroupTarget && !isLocked) ? emit('toggle-visible', selectedTargetIds) : (singleTarget && handleToggleVisibleFor(singleTarget))"
+        @toggle-dock="isMultiSelect || (singleTarget && isGroupTarget && !isLocked) ? emit('toggle-dock', selectedTargetIds) : handleToggleDock()"
+        @toggle-attach="emit('toggle-attach', isMultiSelect || isGroupTarget ? selectedTargetIds : (singleTarget ? [singleTarget.id] : []))"
+        @toggle-lock="isMultiSelect || (singleTarget && isGroupTarget && !isLocked) ? emit('lock-element', selectedTargetIds) : handleToggleLock()"
+        @remove="emit('remove-element', isMultiSelect || isGroupTarget ? selectedTargetIds : (singleElement ? [singleElement.id] : []))"
+        @overflow-change="onToolbarOverflowChange"
+      />
     </div>
 
     <!-- Hover-revealed Floating Toolbar for Locked Targets & Toolbar-Hidden Targets -->
     <div
       v-if="distinctHoveredTarget && hoverToolbarStyle"
       ref="hoverToolbarEl"
-      class="ac-element-toolbar ac-hover-locked-toolbar locked-toolbar"
+      class="ac-toolbar-anchor ac-hover-locked-toolbar"
       :data-element-id="distinctHoveredTarget.id"
       :style="hoverToolbarStyle"
       @pointerdown.stop
     >
-      <div class="ac-toolbar-main">
-        <MdActionBtn
-          v-if="distinctHoveredTarget.locked"
-          icon="do_not_touch"
-          :label="
-            distinctHoveredTarget.visible && distinctHoveredTarget.passThrough
-              ? messages.bar.passthroughOn
-              : messages.bar.passthroughOff
-          "
-          :title="messages.bar.passthroughTitle"
-          :mode="buttonDisplayMode"
-          variant="toggle"
-          :tone="distinctHoveredTarget.visible && distinctHoveredTarget.passThrough ? 'danger' : 'default'"
-          :active="distinctHoveredTarget.visible && distinctHoveredTarget.passThrough"
-          :disabled="!distinctHoveredTarget.visible"
-          size="sm"
-          @click="handleTogglePassThroughFor(distinctHoveredTarget)"
-        />
-        <MdActionBtn
-          :icon="distinctHoveredTarget.visible ? 'visibility' : 'visibility_off'"
-          :label="distinctHoveredTarget.visible ? messages.layers.hide : messages.layers.show"
-          :title="distinctHoveredTarget.visible ? messages.layers.hide : messages.layers.show"
-          :mode="buttonDisplayMode"
-          variant="toggle"
-          :active="!distinctHoveredTarget.visible"
-          size="sm"
-          @click="handleToggleVisibleFor(distinctHoveredTarget)"
-        />
-        <MdActionBtn
-          v-if="targetHasGrid(distinctHoveredTarget)"
-          icon="build"
-          :label="messages.bar.tools"
-          :title="messages.bar.toolsTitle"
-          :mode="buttonDisplayMode"
-          variant="toggle"
-          :active="targetDockVisible(distinctHoveredTarget)"
-          size="sm"
-          @click="handleToggleDockFor(distinctHoveredTarget)"
-        />
-        <MdActionBtn
-          v-if="canAttachWindow"
-          icon="anchor"
-          :label="messages.stage.attach"
-          :title="attachTooltipForIds([distinctHoveredTarget.id])"
-          :mode="buttonDisplayMode"
-          variant="toggle"
-          :active="Boolean(attachedTargets?.[distinctHoveredTarget.id])"
-          size="sm"
-          @click="emit('toggle-attach', [distinctHoveredTarget.id])"
-        />
-        <MdActionBtn
-          :icon="distinctHoveredTarget.locked ? 'lock' : 'lock_open'"
-          :label="distinctHoveredTarget.locked ? messages.stage.unlock : messages.stage.lock"
-          :title="distinctHoveredTarget.locked ? messages.stage.unlock : messages.stage.lock"
-          :mode="buttonDisplayMode"
-          variant="toggle"
-          :active="distinctHoveredTarget.locked"
-          size="sm"
-          @click="handleToggleLockFor(distinctHoveredTarget)"
-        />
-      </div>
+      <ElementToolbar
+        :state="hoverToolbarState"
+        :button-display-mode="buttonDisplayMode"
+        :item-order="elementToolbarOrder"
+        :collapsed-items="elementToolbarCollapsedItems"
+        :locked-toolbar="true"
+        :target-key="distinctHoveredTarget.id"
+        @toggle-passthrough="handleTogglePassThroughFor(distinctHoveredTarget)"
+        @toggle-visible="handleToggleVisibleFor(distinctHoveredTarget)"
+        @toggle-dock="handleToggleDockFor(distinctHoveredTarget)"
+        @toggle-attach="emit('toggle-attach', [distinctHoveredTarget.id])"
+        @toggle-lock="handleToggleLockFor(distinctHoveredTarget)"
+        @overflow-change="onToolbarOverflowChange"
+      />
     </div>
   </div>
 </template>
@@ -1554,102 +1285,13 @@ onBeforeUnmount(() => {
   touch-action: none;
 }
 
-.ac-element-toolbar {
+.ac-toolbar-anchor {
   position: absolute;
   width: max-content;
   transform: translateX(-50%) scale(var(--ac-ui-scale, 1));
   transform-origin: top center;
   max-width: calc((100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 16px) / var(--ac-ui-scale, 1));
   pointer-events: auto;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 6px;
-  border-radius: 18px;
-  background: color-mix(in srgb, var(--md-sys-color-surface-container) 94%, transparent);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42);
-  backdrop-filter: blur(12px);
-}
-
-.ac-element-toolbar.locked-toolbar {
-  opacity: 0.3;
-  transition: opacity 0.14s ease;
-}
-
-.ac-element-toolbar.locked-toolbar:hover,
-.ac-element-toolbar.locked-toolbar:focus-within {
-  opacity: 1;
-}
-
-.ac-toolbar-main {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-}
-
-.ac-toolbar-subrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding-top: 4px;
-  border-top: 1px solid var(--md-sys-color-outline-variant);
-}
-
-.ac-element-toolbar .ac-btn {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 11px;
-}
-
-.ac-segmented {
-  display: inline-flex;
-  align-items: stretch;
-  height: 26px;
-  border-radius: 999px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface-container-high);
-  overflow: hidden;
-  flex-shrink: 0;
-}
-
-.ac-seg-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
-  padding: 0 9px;
-  border: none;
-  border-right: 1px solid var(--md-sys-color-outline-variant);
-  background: transparent;
-  color: var(--md-sys-color-on-surface-variant);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease;
-}
-
-.ac-seg-btn:last-child {
-  border-right: none;
-}
-
-.ac-seg-btn.active {
-  background: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-on-primary-container);
-  font-weight: 600;
-}
-
-.ac-seg-btn:focus-visible {
-  outline: 2px solid var(--md-sys-color-primary);
-  outline-offset: -2px;
-  position: relative;
-  z-index: 1;
 }
 
 .cur-nwse { cursor: nwse-resize; }

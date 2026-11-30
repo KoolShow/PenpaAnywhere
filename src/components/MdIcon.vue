@@ -16,6 +16,7 @@ import cropSvg from '@material-symbols/svg-400/rounded/crop.svg?raw';
 import deleteSvg from '@material-symbols/svg-400/rounded/delete.svg?raw';
 import doNotTouchSvg from '@material-symbols/svg-400/rounded/do_not_touch.svg?raw';
 import dragIndicatorSvg from '@material-symbols/svg-400/rounded/drag_indicator.svg?raw';
+import editSvg from '@material-symbols/svg-400/rounded/edit.svg?raw';
 import gridOnSvg from '@material-symbols/svg-400/rounded/grid_on.svg?raw';
 import imageSvg from '@material-symbols/svg-400/rounded/image.svg?raw';
 import keepSvg from '@material-symbols/svg-400/rounded/keep.svg?raw';
@@ -26,6 +27,7 @@ import layersSvg from '@material-symbols/svg-400/rounded/layers.svg?raw';
 import lockSvg from '@material-symbols/svg-400/rounded/lock.svg?raw';
 import lockOpenSvg from '@material-symbols/svg-400/rounded/lock_open.svg?raw';
 import logoutSvg from '@material-symbols/svg-400/rounded/logout.svg?raw';
+import moreVertSvg from '@material-symbols/svg-400/rounded/more_vert.svg?raw';
 import openInNewSvg from '@material-symbols/svg-400/rounded/open_in_new.svg?raw';
 import recenterSvg from '@material-symbols/svg-400/rounded/recenter.svg?raw';
 import removeSvg from '@material-symbols/svg-400/rounded/remove.svg?raw';
@@ -56,6 +58,7 @@ const ICONS = {
   delete: deleteSvg,
   do_not_touch: doNotTouchSvg,
   drag_indicator: dragIndicatorSvg,
+  edit: editSvg,
   grid_on: gridOnSvg,
   image: imageSvg,
   keep: keepSvg,
@@ -66,6 +69,7 @@ const ICONS = {
   lock: lockSvg,
   lock_open: lockOpenSvg,
   logout: logoutSvg,
+  more_vert: moreVertSvg,
   open_in_new: openInNewSvg,
   recenter: recenterSvg,
   remove: removeSvg,
