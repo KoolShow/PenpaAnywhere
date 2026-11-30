@@ -6,6 +6,7 @@ import {
   type AndroidThemeBundle,
 } from './platform';
 import { loadPersistedState, patchPersistedState, type ThemeMode } from './storage';
+import { getOpenerSharedHost } from './sharedHost';
 
 export type ResolvedColorScheme = 'dark' | 'light';
 
@@ -596,6 +597,29 @@ export function initDynamicThemeBridge(): void {
 
   // 2. Windows / macOS (Tauri 2): zero-polling OS dark mode + accent color sync
   if (platform === 'tauri') {
+    const openerHost = getOpenerSharedHost();
+    if (openerHost) {
+      const applyHostTokens = (tokens: Record<string, string>) => {
+        applyMd3Tokens(tokens);
+        try {
+          const openerRoot = (window.opener as Window | null)?.document?.documentElement;
+          if (openerRoot) {
+            const scheme = openerRoot.dataset.colorScheme || openerRoot.style.colorScheme;
+            if (scheme) {
+              document.documentElement.dataset.colorScheme = scheme;
+              document.documentElement.style.colorScheme = scheme;
+            }
+          }
+        } catch {
+          // ignore if opener document is unavailable
+        }
+      };
+      applyHostTokens(openerHost.getMd3Tokens());
+      const unsub = openerHost.subscribeThemeTokens(applyHostTokens);
+      window.addEventListener('pagehide', unsub, { once: true });
+      return;
+    }
+
     void (async () => {
       try {
         const { invoke } = await import('@tauri-apps/api/core');

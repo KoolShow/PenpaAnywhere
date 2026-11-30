@@ -150,8 +150,215 @@ export function multiplyMat3(a: Mat3, b: Mat3): Mat3 {
 }
 
 /**
- * Pan viewport by a delta measured in viewport pixels.
+ * Desktop-space rectangle:
+ * - On Windows: virtual desktop physical pixels.
+ * - On macOS: unified AppKit/CoreGraphics logical points (matches WKWebView CSS px).
  */
+export interface DesktopRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Snapshot of a connected display reported by the OS.
+ * Explicitly distinguishes OS System Primary Monitor (`isPrimary`) from the
+ * App Launch Monitor (`isLaunch`, where the user started the application).
+ */
+export interface MonitorDescriptor {
+  id: string;
+  name: string;
+  desktopRect: DesktopRect;
+  workArea: DesktopRect;
+  scale: number;
+  isPrimary: boolean;
+  isLaunch: boolean;
+}
+
+/**
+ * Build a WorldViewportTransform that projects Desktop Coordinates directly into a
+ * specific monitor's local CSS viewport:
+ *   cssX = (desktopX - monitor.desktopRect.x) / monitor.scale
+ *   cssY = (desktopY - monitor.desktopRect.y) / monitor.scale
+ */
+export function monitorToViewportTransform(monitor: MonitorDescriptor): WorldViewportTransform {
+  const safeScale =
+    typeof monitor.scale === 'number' && Number.isFinite(monitor.scale) && monitor.scale > 0.1
+      ? monitor.scale
+      : 1;
+  return {
+    offsetX: monitor.desktopRect.x,
+    offsetY: monitor.desktopRect.y,
+    zoom: 1 / safeScale,
+  };
+}
+
+export function desktopToMonitorCss(pt: Point2D, monitor: MonitorDescriptor): Point2D {
+  return worldToViewport(pt, monitorToViewportTransform(monitor));
+}
+
+export function monitorCssToDesktop(pt: Point2D, monitor: MonitorDescriptor): Point2D {
+  return viewportToWorld(pt, monitorToViewportTransform(monitor));
+}
+
+export function desktopQuadToMonitorCss(
+  quad: [Point2D, Point2D, Point2D, Point2D],
+  monitor: MonitorDescriptor,
+): [Point2D, Point2D, Point2D, Point2D] {
+  return worldQuadToViewport(quad, monitorToViewportTransform(monitor));
+}
+
+export function monitorCssQuadToDesktop(
+  quad: [Point2D, Point2D, Point2D, Point2D],
+  monitor: MonitorDescriptor,
+): [Point2D, Point2D, Point2D, Point2D] {
+  const v = monitorToViewportTransform(monitor);
+  return [
+    viewportToWorld(quad[0], v),
+    viewportToWorld(quad[1], v),
+    viewportToWorld(quad[2], v),
+    viewportToWorld(quad[3], v),
+  ];
+}
+
+export function quadCentroid(quad: [Point2D, Point2D, Point2D, Point2D]): Point2D {
+  return {
+    x: (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25,
+    y: (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25,
+  };
+}
+
+/**
+ * Find the monitor containing a desktop point, falling back to the nearest monitor
+ * (Euclidean distance to rect) if the point lies in a dead void between heterogeneous displays.
+ */
+export function findMonitorContainingDesktopPoint(
+  pt: Point2D,
+  monitors: ReadonlyArray<MonitorDescriptor>,
+): MonitorDescriptor | null {
+  if (monitors.length === 0) return null;
+  for (const m of monitors) {
+    const r = m.desktopRect;
+    if (pt.x >= r.x && pt.x < r.x + r.w && pt.y >= r.y && pt.y < r.y + r.h) {
+      return m;
+    }
+  }
+  let best = monitors[0];
+  let bestDistSq = Infinity;
+  for (const m of monitors) {
+    const r = m.desktopRect;
+    const cx = Math.max(r.x, Math.min(r.x + r.w, pt.x));
+    const cy = Math.max(r.y, Math.min(r.y + r.h, pt.y));
+    const dx = pt.x - cx;
+    const dy = pt.y - cy;
+    const distSq = dx * dx + dy * dy;
+    if (distSq < bestDistSq) {
+      bestDistSq = distSq;
+      best = m;
+    }
+  }
+  return best;
+}
+
+/**
+ * Resolve the owning monitor of an element in Desktop space by its quad center.
+ */
+export function findOwnerMonitorForDesktopQuad(
+  desktopQuad: [Point2D, Point2D, Point2D, Point2D],
+  monitors: ReadonlyArray<MonitorDescriptor>,
+): MonitorDescriptor | null {
+  return findMonitorContainingDesktopPoint(quadCentroid(desktopQuad), monitors);
+}
+
+/**
+ * Check whether a desktop-space quad's AABB overlaps a monitor's desktop bounds
+ * (expanded by optional desktop-space margin for gizmo handles / floating toolbars).
+ */
+export function quadIntersectsMonitor(
+  desktopQuad: [Point2D, Point2D, Point2D, Point2D],
+  monitor: MonitorDescriptor,
+  marginDesktop = 0,
+): boolean {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const p of desktopQuad) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const r = monitor.desktopRect;
+  return (
+    maxX >= r.x - marginDesktop &&
+    minX <= r.x + r.w + marginDesktop &&
+    maxY >= r.y - marginDesktop &&
+    minY <= r.y + r.h + marginDesktop
+  );
+}
+
+/**
+ * Windows Per-Monitor V2 scaling behavior: when an element's owning monitor switches from
+ * `prevScale` to `nextScale`, rescale its desktop corners around `pivotDesktop` by `nextScale / prevScale`
+ * so its visual physical size remains consistent across mixed-DPI displays.
+ */
+export function rescaleDesktopQuadForMonitorChange(
+  desktopQuad: [Point2D, Point2D, Point2D, Point2D],
+  prevScale: number,
+  nextScale: number,
+  pivotDesktop?: Point2D,
+): [Point2D, Point2D, Point2D, Point2D] {
+  const s0 = prevScale > 0.1 ? prevScale : 1;
+  const s1 = nextScale > 0.1 ? nextScale : 1;
+  const ratio = s1 / s0;
+  if (Math.abs(ratio - 1) < 1e-4) {
+    return [
+      { ...desktopQuad[0] },
+      { ...desktopQuad[1] },
+      { ...desktopQuad[2] },
+      { ...desktopQuad[3] },
+    ];
+  }
+  const pivot = pivotDesktop ?? quadCentroid(desktopQuad);
+  return [
+    { x: pivot.x + (desktopQuad[0].x - pivot.x) * ratio, y: pivot.y + (desktopQuad[0].y - pivot.y) * ratio },
+    { x: pivot.x + (desktopQuad[1].x - pivot.x) * ratio, y: pivot.y + (desktopQuad[1].y - pivot.y) * ratio },
+    { x: pivot.x + (desktopQuad[2].x - pivot.x) * ratio, y: pivot.y + (desktopQuad[2].y - pivot.y) * ratio },
+    { x: pivot.x + (desktopQuad[3].x - pivot.x) * ratio, y: pivot.y + (desktopQuad[3].y - pivot.y) * ratio },
+  ];
+}
+
+/**
+ * Recovery helper: if a desktop-space quad no longer intersects ANY connected monitor
+ * (e.g., after unplugging a display or dragging an attached window off-screen), translate it
+ * cleanly onto the nearest connected monitor's work area so the user is never stranded.
+ */
+export function clampQuadToVisibleMonitors(
+  desktopQuad: [Point2D, Point2D, Point2D, Point2D],
+  monitors: ReadonlyArray<MonitorDescriptor>,
+): [Point2D, Point2D, Point2D, Point2D] {
+  if (monitors.length === 0) return desktopQuad;
+  if (monitors.some((m) => quadIntersectsMonitor(desktopQuad, m, 0))) {
+    return desktopQuad;
+  }
+  const centroid = quadCentroid(desktopQuad);
+  const target = findMonitorContainingDesktopPoint(centroid, monitors);
+  if (!target) return desktopQuad;
+  const wa = target.workArea;
+  const targetCx = wa.x + wa.w * 0.5;
+  const targetCy = wa.y + wa.h * 0.5;
+  const dx = targetCx - centroid.x;
+  const dy = targetCy - centroid.y;
+  return [
+    { x: desktopQuad[0].x + dx, y: desktopQuad[0].y + dy },
+    { x: desktopQuad[1].x + dx, y: desktopQuad[1].y + dy },
+    { x: desktopQuad[2].x + dx, y: desktopQuad[2].y + dy },
+    { x: desktopQuad[3].x + dx, y: desktopQuad[3].y + dy },
+  ];
+}
+
 export function panViewportBy(
   v: WorldViewportTransform,
   dxViewport: number,

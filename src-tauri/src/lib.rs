@@ -1,190 +1,42 @@
+mod attachment;
 mod geometry;
 mod io_utils;
+mod monitors;
 #[cfg(target_os = "macos")]
 mod platform_macos;
 #[cfg(windows)]
 mod platform_win;
+mod poller;
 mod state;
+mod windows;
 
+use crate::attachment::{
+    attach_target_to_window_under_point, detach_all_window_attachments, detach_target_window,
+    AttachmentTrackerState,
+};
 use crate::geometry::{
-    bounds_intersect_available_monitor_work_area, emit_safe_area_insets,
-    fit_normal_window_to_monitor, fit_overlay_window_to_monitor, read_window_safe_area_insets,
-    refit_overlay_if_mismatched,
+    emit_safe_area_insets, fit_overlay_window_to_monitor, refit_overlay_if_mismatched,
 };
 use crate::io_utils::{decode_base64, is_allowed_external_url, pick_unique_file_path};
+use crate::monitors::{enumerate_monitors, resolve_main_monitor};
 use crate::state::{
-    apply_window_theme, handle_system_theme_update, lock_state_overlay, AppOverlayState, HitRect,
-    HitState, Point2D, SafeAreaInsets,
+    apply_window_theme, handle_system_theme_update, lock_hit_state, AppOverlayState, HitState,
+    ViewportHitState,
 };
+use crate::windows::{
+    bring_surface_to_front, destroy_surface_window, disable_window_transitions, end_surface_drag,
+    focus_window, get_monitors, get_safe_area_insets, handle_linked_new_window,
+    is_any_app_window_focused, set_always_on_top, set_click_through, set_drag_active,
+    set_multi_monitor_enabled, set_overlay_window_mode, set_surface_bounds, set_surface_title,
+    set_surface_visible, start_surface_drag, update_hit_regions, viewport_ready,
+};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::{window::Color, Manager, State, Theme, WebviewWindow};
-
-#[tauri::command]
-fn set_click_through(
-    window: WebviewWindow,
-    state: State<'_, AppOverlayState>,
-    ignore: bool,
-) -> Result<(), String> {
-    if let Ok(mut guard) = state.0.lock() {
-        guard.force_click_through = ignore;
-        if !ignore {
-            guard.last_ignore = Some(false);
-            let _ = window.set_ignore_cursor_events(false);
-        }
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn set_always_on_top(
-    window: WebviewWindow,
-    state: State<'_, AppOverlayState>,
-    always_on_top: bool,
-) -> Result<(), String> {
-    if let Ok(mut guard) = state.0.lock() {
-        guard.always_on_top = always_on_top;
-    }
-    window
-        .set_always_on_top(always_on_top)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn set_overlay_window_mode(
-    window: WebviewWindow,
-    state: State<'_, AppOverlayState>,
-    overlay: bool,
-) -> Result<(), String> {
-    let (was_overlay, saved_bounds, theme_mode, is_dark, always_on_top) = {
-        let mut guard = state
-            .0
-            .lock()
-            .map_err(|_| "overlay state lock poisoned".to_string())?;
-        let prev = guard.is_overlay_mode;
-        guard.is_overlay_mode = overlay;
-        guard.auto_passthrough = overlay;
-        if !overlay {
-            guard.force_click_through = false;
-            guard.last_ignore = Some(false);
-        } else {
-            guard.last_ignore = None;
-        }
-        (
-            prev,
-            guard.saved_normal_bounds,
-            guard.window_theme_mode.clone(),
-            guard.window_is_dark,
-            guard.always_on_top,
-        )
-    };
-
-    if !overlay {
-        let _ = window.set_ignore_cursor_events(false);
-        window
-            .set_always_on_top(always_on_top)
-            .map_err(|e| e.to_string())?;
-        apply_window_theme(&window, &theme_mode, is_dark, false);
-        let _ = window.set_decorations(true);
-        let _ = window.set_resizable(true);
-        let _ = window.set_maximizable(true);
-        let _ = window.set_shadow(true);
-
-        if was_overlay {
-            if let Some((pos, size)) = saved_bounds {
-                if bounds_intersect_available_monitor_work_area(&window, pos, size) {
-                    let _ = window.set_size(size);
-                    let _ = window.set_position(pos);
-                } else {
-                    fit_normal_window_to_monitor(&window);
-                }
-            } else {
-                fit_normal_window_to_monitor(&window);
-            }
-            let _ = window.set_focus();
-        }
-        emit_safe_area_insets(&window, false);
-        return Ok(());
-    }
-
-    if !was_overlay {
-        let is_max = window.is_maximized().unwrap_or(false);
-        let is_min = window.is_minimized().unwrap_or(false);
-        if !is_max && !is_min {
-            if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-                if size.width >= 320 && size.height >= 240 {
-                    if let Ok(mut guard) = state.0.lock() {
-                        guard.saved_normal_bounds = Some((pos, size));
-                    }
-                }
-            }
-        }
-        if is_max {
-            let _ = window.unmaximize();
-        }
-    }
-
-    let _ = window.set_decorations(false);
-    let _ = window.set_maximizable(false);
-    let _ = window.set_resizable(false);
-    let _ = window.set_shadow(false);
-    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-    window
-        .set_always_on_top(always_on_top)
-        .map_err(|e| e.to_string())?;
-    fit_overlay_window_to_monitor(&window);
-    emit_safe_area_insets(&window, true);
-    Ok(())
-}
-
-#[tauri::command]
-fn update_hit_regions(
-    window: WebviewWindow,
-    state: State<'_, AppOverlayState>,
-    enabled: bool,
-    force_click_through: bool,
-    bar_rect: HitRect,
-    dock_rect: HitRect,
-    ui_rects: Option<Vec<HitRect>>,
-    quads: Option<Vec<Vec<Point2D>>>,
-    quad: Option<Vec<Point2D>>,
-    gizmo_quad: Option<Vec<Point2D>>,
-) -> Result<(), String> {
-    if let Ok(mut guard) = state.0.lock() {
-        guard.auto_passthrough = enabled;
-        guard.force_click_through = force_click_through;
-        guard.bar_rect = bar_rect;
-        guard.dock_rect = dock_rect;
-        guard.ui_rects = ui_rects.unwrap_or_default();
-        let mut next_quads = quads.unwrap_or_default();
-        if next_quads.is_empty() {
-            if let Some(q) = quad {
-                if q.len() == 4 {
-                    next_quads.push(q);
-                }
-            }
-        }
-        guard.quads = next_quads;
-        guard.gizmo_quad = gizmo_quad.filter(|q| q.len() == 4);
-        guard.initialized = guard.bar_rect.w > 0.0 && guard.bar_rect.h > 0.0;
-        if !enabled {
-            guard.last_ignore = Some(false);
-            let _ = window.set_ignore_cursor_events(false);
-        }
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn set_drag_active(state: State<'_, AppOverlayState>, active: bool) -> Result<(), String> {
-    if let Ok(mut guard) = state.0.lock() {
-        guard.drag_active = active;
-    }
-    Ok(())
-}
+use tauri::{window::Color, AppHandle, Manager, State, Theme, WebviewWindow, WebviewWindowBuilder};
 
 #[tauri::command]
 fn set_window_theme(
-    window: WebviewWindow,
+    app: AppHandle,
     state: State<'_, AppOverlayState>,
     mode: String,
     dark: bool,
@@ -193,14 +45,15 @@ fn set_window_theme(
         "dark" | "light" => mode,
         _ => "auto".to_string(),
     };
-    let is_overlay = if let Ok(mut guard) = state.0.lock() {
+    let is_overlay = {
+        let mut guard = lock_hit_state(&state.0)?;
         guard.window_theme_mode = normalized.clone();
         guard.window_is_dark = dark;
         guard.is_overlay_mode
-    } else {
-        true
     };
-    apply_window_theme(&window, &normalized, dark, is_overlay);
+    if let Some(main_win) = app.get_webview_window("main") {
+        apply_window_theme(&main_win, &normalized, dark, is_overlay);
+    }
     Ok(())
 }
 
@@ -250,7 +103,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn save_download_file(
-    app: tauri::AppHandle,
+    app: AppHandle,
     filename: String,
     base64_data: String,
 ) -> Result<String, String> {
@@ -273,8 +126,9 @@ fn save_download_file(
 }
 
 #[tauri::command]
-fn close_app(window: WebviewWindow) -> Result<(), String> {
-    window.close().map_err(|e| e.to_string())
+fn close_app(app: AppHandle) -> Result<(), String> {
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -283,20 +137,30 @@ fn is_debug_build() -> bool {
 }
 
 #[tauri::command]
-fn toggle_devtools(window: WebviewWindow) -> bool {
+fn toggle_devtools(
+    app: AppHandle,
+    window: WebviewWindow,
+    target_label: Option<String>,
+) -> Result<bool, String> {
     #[cfg(debug_assertions)]
     {
-        if window.is_devtools_open() {
-            window.close_devtools();
+        let label = target_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| window.label().to_string());
+        let target = app
+            .get_webview_window(&label)
+            .ok_or_else(|| format!("target window '{label}' not found"))?;
+        if target.is_devtools_open() {
+            target.close_devtools();
         } else {
-            window.open_devtools();
+            target.open_devtools();
         }
-        true
+        Ok(true)
     }
     #[cfg(not(debug_assertions))]
     {
-        let _ = window;
-        false
+        let _ = (app, window, target_label);
+        Ok(false)
     }
 }
 
@@ -322,11 +186,11 @@ fn get_system_theme(window: WebviewWindow) -> String {
 fn get_system_accent_color() -> Option<String> {
     #[cfg(windows)]
     {
-        return platform_win::read_windows_accent_hex();
+        platform_win::read_windows_accent_hex()
     }
     #[cfg(target_os = "macos")]
     {
-        return platform_macos::read_macos_accent_hex();
+        platform_macos::read_macos_accent_hex()
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -334,24 +198,24 @@ fn get_system_accent_color() -> Option<String> {
     }
 }
 
-#[tauri::command]
-fn get_safe_area_insets(
-    window: WebviewWindow,
-    state: State<'_, AppOverlayState>,
-) -> SafeAreaInsets {
-    let is_overlay = lock_state_overlay(&state.0);
-    read_window_safe_area_insets(&window, is_overlay)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut initial_viewports = HashMap::new();
+    initial_viewports.insert(
+        "main".to_string(),
+        ViewportHitState {
+            auto_passthrough: true,
+            initialized: false,
+            ..Default::default()
+        },
+    );
+
     let shared_state = Arc::new(Mutex::new(HitState {
         is_overlay_mode: true,
         always_on_top: true,
         window_theme_mode: "auto".to_string(),
         window_is_dark: true,
-        auto_passthrough: true,
-        initialized: false,
+        viewports: initial_viewports,
         ..Default::default()
     }));
 
@@ -359,6 +223,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppOverlayState(shared_state))
+        .manage(AttachmentTrackerState::default())
         .invoke_handler(tauri::generate_handler![
             set_click_through,
             set_always_on_top,
@@ -373,94 +238,174 @@ pub fn run() {
             get_safe_area_insets,
             close_app,
             is_debug_build,
-            toggle_devtools
+            toggle_devtools,
+            get_monitors,
+            set_multi_monitor_enabled,
+            viewport_ready,
+            set_surface_bounds,
+            set_surface_visible,
+            bring_surface_to_front,
+            set_surface_title,
+            destroy_surface_window,
+            start_surface_drag,
+            end_surface_drag,
+            is_any_app_window_focused,
+            focus_window,
+            attach_target_to_window_under_point,
+            detach_target_window,
+            detach_all_window_attachments
         ])
         .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                let _ = window.set_shadow(false);
-                let _ = window.set_maximizable(false);
-                let _ = window.set_resizable(false);
-                let _ = window.set_always_on_top(true);
-                let _ = window.set_ignore_cursor_events(false);
-                fit_overlay_window_to_monitor(&window);
-                emit_safe_area_insets(&window, true);
+            let app_handle = app.handle().clone();
 
-                let win_for_evt = window.clone();
-                let state_for_evt = Arc::clone(&state_for_setup);
-                let last_overlay_mon = Arc::new(Mutex::new(
-                    window
-                        .current_monitor()
-                        .ok()
-                        .flatten()
-                        .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height))),
-                ));
-                window.on_window_event(move |event| match event {
-                    tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                        let is_overlay = lock_state_overlay(&state_for_evt);
-                        if is_overlay {
-                            fit_overlay_window_to_monitor(&win_for_evt);
-                        }
-                        emit_safe_area_insets(&win_for_evt, is_overlay);
-                    }
-                    tauri::WindowEvent::Resized(_) => {
-                        let is_overlay = lock_state_overlay(&state_for_evt);
-                        if is_overlay {
-                            refit_overlay_if_mismatched(&win_for_evt);
-                        }
-                        emit_safe_area_insets(&win_for_evt, is_overlay);
-                    }
-                    tauri::WindowEvent::Moved(_) => {
-                        let is_overlay = lock_state_overlay(&state_for_evt);
-                        if is_overlay {
-                            if let Ok(Some(mon)) = win_for_evt.current_monitor() {
-                                let geom = (
-                                    (mon.position().x, mon.position().y),
-                                    (mon.size().width, mon.size().height),
-                                );
-                                let mon_changed = last_overlay_mon
-                                    .lock()
-                                    .map(|mut prev| {
-                                        if *prev != Some(geom) {
-                                            *prev = Some(geom);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    })
-                                    .unwrap_or(false);
-                                if mon_changed {
-                                    fit_overlay_window_to_monitor(&win_for_evt);
-                                }
-                            }
-                            emit_safe_area_insets(&win_for_evt, true);
-                        }
-                    }
-                    tauri::WindowEvent::ThemeChanged(theme) => {
-                        let is_dark = matches!(theme, Theme::Dark);
-                        handle_system_theme_update(&win_for_evt, &state_for_evt, is_dark);
-                    }
-                    _ => {}
-                });
+            // Build `main` manually ("create": false in tauri.conf.json) so we can attach
+            // `.on_new_window(handle_linked_new_window)` for same-renderer linked windows.
+            let win_cfg = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|w| w.label == "main")
+                .cloned()
+                .ok_or_else(|| "missing 'main' window config in tauri.conf.json".to_string())?;
 
-                #[cfg(windows)]
-                {
-                    platform_win::spawn_windows_theme_watchers(
-                        window.clone(),
-                        Arc::clone(&state_for_setup),
-                    );
-                    platform_win::spawn_windows_overlay_poller(window, state_for_setup);
-                }
+            let app_for_new_win = app_handle.clone();
+            let state_for_new_win = Arc::clone(&state_for_setup);
+            let window = WebviewWindowBuilder::from_config(&app_handle, &win_cfg)?
+                .disable_drag_drop_handler()
+                .on_new_window(move |url, features| {
+                    handle_linked_new_window(&app_for_new_win, &state_for_new_win, url, features)
+                })
+                .build()?;
 
-                #[cfg(target_os = "macos")]
-                {
-                    platform_macos::spawn_macos_theme_watcher(
-                        window.clone(),
-                        Arc::clone(&state_for_setup),
-                    );
-                    platform_macos::spawn_macos_overlay_poller(window, state_for_setup);
-                }
+            // Snapshot initial monitor topology and launch monitor.
+            #[cfg(windows)]
+            let launch_id = platform_win::detect_launch_monitor_id();
+            #[cfg(target_os = "macos")]
+            let launch_id = {
+                let raw = enumerate_monitors(&app_handle, None, &[]);
+                platform_macos::detect_launch_monitor_id(&raw)
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let launch_id: Option<String> = None;
+
+            let initial_monitors = enumerate_monitors(&app_handle, launch_id.as_deref(), &[]);
+            let resolved_main = resolve_main_monitor(&initial_monitors, launch_id.as_deref());
+            if let Ok(mut guard) = state_for_setup.lock() {
+                guard.launch_monitor_id = launch_id;
+                guard.main_monitor_id = resolved_main.as_ref().map(|m| m.id.clone());
+                guard.monitors = initial_monitors;
             }
+
+            let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
+            let _ = window.set_shadow(false);
+            let _ = window.set_maximizable(false);
+            let _ = window.set_resizable(false);
+            let _ = window.set_always_on_top(true);
+            let _ = window.set_ignore_cursor_events(false);
+            disable_window_transitions(&window);
+            fit_overlay_window_to_monitor(&window, resolved_main.as_ref());
+            emit_safe_area_insets(&window, true, resolved_main.as_ref());
+
+            let win_for_evt = window.clone();
+            let app_for_close = app_handle.clone();
+            let state_for_evt = Arc::clone(&state_for_setup);
+            let last_overlay_mon = Arc::new(Mutex::new(
+                window
+                    .current_monitor()
+                    .ok()
+                    .flatten()
+                    .map(|m| ((m.position().x, m.position().y), (m.size().width, m.size().height))),
+            ));
+            window.on_window_event(move |event| match event {
+                tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    let (is_overlay, mon_hint) = state_for_evt
+                        .lock()
+                        .map(|g| {
+                            let hint = if g.multi_monitor_enabled {
+                                resolve_main_monitor(&g.monitors, g.main_monitor_id.as_deref())
+                            } else {
+                                None
+                            };
+                            (g.is_overlay_mode, hint)
+                        })
+                        .unwrap_or((true, None));
+                    if is_overlay {
+                        fit_overlay_window_to_monitor(&win_for_evt, mon_hint.as_ref());
+                    }
+                    emit_safe_area_insets(&win_for_evt, is_overlay, mon_hint.as_ref());
+                }
+                tauri::WindowEvent::Resized(_) => {
+                    let (is_overlay, mon_hint) = state_for_evt
+                        .lock()
+                        .map(|g| {
+                            let hint = if g.multi_monitor_enabled {
+                                resolve_main_monitor(&g.monitors, g.main_monitor_id.as_deref())
+                            } else {
+                                None
+                            };
+                            (g.is_overlay_mode, hint)
+                        })
+                        .unwrap_or((true, None));
+                    if is_overlay {
+                        refit_overlay_if_mismatched(&win_for_evt, mon_hint.as_ref());
+                    }
+                    emit_safe_area_insets(&win_for_evt, is_overlay, mon_hint.as_ref());
+                }
+                tauri::WindowEvent::Moved(_) => {
+                    let (is_overlay, multi_enabled) = state_for_evt
+                        .lock()
+                        .map(|g| (g.is_overlay_mode, g.multi_monitor_enabled))
+                        .unwrap_or((true, false));
+                    if is_overlay && !multi_enabled {
+                        if let Ok(Some(mon)) = win_for_evt.current_monitor() {
+                            let geom = (
+                                (mon.position().x, mon.position().y),
+                                (mon.size().width, mon.size().height),
+                            );
+                            let mon_changed = last_overlay_mon
+                                .lock()
+                                .map(|mut prev| {
+                                    if *prev != Some(geom) {
+                                        *prev = Some(geom);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                })
+                                .unwrap_or(false);
+                            if mon_changed {
+                                fit_overlay_window_to_monitor(&win_for_evt, None);
+                            }
+                        }
+                        emit_safe_area_insets(&win_for_evt, true, None);
+                    }
+                }
+                tauri::WindowEvent::ThemeChanged(theme) => {
+                    let is_dark = matches!(theme, Theme::Dark);
+                    handle_system_theme_update(&win_for_evt, &state_for_evt, is_dark);
+                }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    app_for_close.exit(0);
+                }
+                _ => {}
+            });
+
+            #[cfg(windows)]
+            platform_win::spawn_windows_theme_watchers(
+                window.clone(),
+                Arc::clone(&state_for_setup),
+            );
+
+            #[cfg(target_os = "macos")]
+            platform_macos::spawn_macos_theme_watcher(
+                window.clone(),
+                Arc::clone(&state_for_setup),
+            );
+
+            #[cfg(any(windows, target_os = "macos"))]
+            poller::spawn_overlay_poller(app_handle, state_for_setup);
+
             Ok(())
         })
         .run(tauri::generate_context!())

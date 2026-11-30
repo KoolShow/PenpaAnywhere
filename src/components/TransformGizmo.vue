@@ -45,7 +45,7 @@ import {
   type WorldViewportTransform,
 } from '../core/world';
 import { safeAreaInsets } from '../core/safeArea';
-import { messages } from '../core/i18n';
+import { formatMessage, messages } from '../core/i18n';
 import MdActionBtn from './MdActionBtn.vue';
 import { beginGlobalDrag, endGlobalDrag, tryCapturePointer, tryReleasePointer } from '../core/dragGuard';
 
@@ -68,6 +68,9 @@ const props = defineProps<{
   buttonDisplayMode: ButtonDisplayMode;
   cropDraft: CropDraft | null;
   gridBounds?: GridBoundsNormalized;
+  showSelectionToolbar?: boolean;
+  canAttachWindow?: boolean;
+  attachedTargets?: Record<string, string>;
 }>();
 
 const emit = defineEmits<{
@@ -85,6 +88,7 @@ const emit = defineEmits<{
   (e: 'toggle-visible', ids: string[]): void;
   (e: 'toggle-passthrough', id: string): void;
   (e: 'toggle-dock', ids: string[]): void;
+  (e: 'toggle-attach', ids: string[]): void;
   (e: 'bring-front', ids: string[]): void;
   (e: 'send-back', ids: string[]): void;
   (e: 'remove-element', ids: string[]): void;
@@ -111,6 +115,17 @@ let altPressed = false;
 const isMultiSelect = computed(() => props.selectedTargets.length >= 2);
 const selectedTargetIds = computed(() => props.selectedTargets.map((t) => t.id));
 const selectedSetCaps = computed(() => inspectTargetSet(props.selectedTargets, props.allowDelete));
+const anySelectedTargetAttached = computed(() =>
+  selectedTargetIds.value.some((id) => Boolean(props.attachedTargets?.[id])),
+);
+
+function attachTooltipForIds(ids: string[]): string {
+  for (const id of ids) {
+    const title = props.attachedTargets?.[id];
+    if (title) return formatMessage(messages.value.stage.attachedTitle, { title });
+  }
+  return messages.value.stage.attachTitle;
+}
 const linkedHighlightPointsSvg = computed(() => {
   if (!props.linkedHighlightQuad) return '';
   const vp = worldQuadToViewport(props.linkedHighlightQuad, props.viewportTransform);
@@ -967,7 +982,7 @@ onBeforeUnmount(() => {
 
     <!-- Unified MD3 Floating Context Toolbar (Multi-Select / Group / Element / Crop / Locked) -->
     <div
-      v-if="(isMultiSelect || singleTarget) && floatingToolbarStyle"
+      v-if="showSelectionToolbar !== false && (isMultiSelect || singleTarget) && floatingToolbarStyle"
       ref="toolbarEl"
       class="ac-element-toolbar"
       :class="{ 'locked-toolbar': !isMultiSelect && isLocked }"
@@ -1056,6 +1071,18 @@ onBeforeUnmount(() => {
           />
 
           <MdActionBtn
+            v-if="canAttachWindow"
+            icon="anchor"
+            :label="messages.stage.attach"
+            :title="attachTooltipForIds(selectedTargetIds)"
+            :mode="buttonDisplayMode"
+            variant="toggle"
+            :active="anySelectedTargetAttached"
+            size="sm"
+            @click="emit('toggle-attach', selectedTargetIds)"
+          />
+
+          <MdActionBtn
             v-if="selectedSetCaps.canLock"
             icon="lock_open"
             :label="messages.stage.lock"
@@ -1116,6 +1143,17 @@ onBeforeUnmount(() => {
             :active="targetDockVisible(singleTarget)"
             size="sm"
             @click="handleToggleDock"
+          />
+          <MdActionBtn
+            v-if="canAttachWindow"
+            icon="anchor"
+            :label="messages.stage.attach"
+            :title="attachTooltipForIds([singleTarget.id])"
+            :mode="buttonDisplayMode"
+            variant="toggle"
+            :active="Boolean(attachedTargets?.[singleTarget.id])"
+            size="sm"
+            @click="emit('toggle-attach', [singleTarget.id])"
           />
           <MdActionBtn
             icon="lock"
@@ -1244,6 +1282,18 @@ onBeforeUnmount(() => {
           />
 
           <MdActionBtn
+            v-if="canAttachWindow"
+            icon="anchor"
+            :label="messages.stage.attach"
+            :title="attachTooltipForIds([singleElement.id])"
+            :mode="buttonDisplayMode"
+            variant="toggle"
+            :active="Boolean(attachedTargets?.[singleElement.id])"
+            size="sm"
+            @click="emit('toggle-attach', [singleElement.id])"
+          />
+
+          <MdActionBtn
             icon="lock_open"
             :label="messages.stage.lock"
             :title="messages.stage.lock"
@@ -1314,6 +1364,17 @@ onBeforeUnmount(() => {
           :active="targetDockVisible(distinctHoveredTarget)"
           size="sm"
           @click="handleToggleDockFor(distinctHoveredTarget)"
+        />
+        <MdActionBtn
+          v-if="canAttachWindow"
+          icon="anchor"
+          :label="messages.stage.attach"
+          :title="attachTooltipForIds([distinctHoveredTarget.id])"
+          :mode="buttonDisplayMode"
+          variant="toggle"
+          :active="Boolean(attachedTargets?.[distinctHoveredTarget.id])"
+          size="sm"
+          @click="emit('toggle-attach', [distinctHoveredTarget.id])"
         />
         <MdActionBtn
           :icon="distinctHoveredTarget.locked ? 'lock' : 'lock_open'"

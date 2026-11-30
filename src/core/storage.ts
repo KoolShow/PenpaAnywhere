@@ -4,6 +4,7 @@ import type { AppLocale } from './i18n';
 import type { WorldViewportTransform } from './world';
 import type { CanvasImageItemMeta, MediaCrop } from './canvasItems';
 import type { HotkeyBinding } from './hotkey';
+import { getOpenerSharedHost } from './sharedHost';
 
 export interface PersistedHotkeyWindowState {
   xRatio: number;
@@ -92,6 +93,7 @@ export interface PersistedAppState {
   /** Persisted element groups (atomic selection & drag units). */
   elementGroups?: PersistedElementGroup[];
   bar?: PersistedBarState;
+  barByMonitor?: Record<string, PersistedBarState>;
   dock?: PersistedDockState;
   layersWindow?: PersistedLayersWindowState;
   customCssEnabled?: boolean;
@@ -105,6 +107,7 @@ export interface PersistedAppState {
   penpaScale?: number;
   penpaBlurOpacity?: number;
   overlayFullCanvas?: boolean;
+  multiMonitorEnabled?: boolean;
   showUnavailableOptions?: boolean;
   simpleOverlayResetHotkey?: HotkeyBinding | null;
   hotkeyWindow?: PersistedHotkeyWindowState;
@@ -209,6 +212,7 @@ export function loadPersistedState(): PersistedAppState {
 }
 
 export function flushPersistedStateNow(): void {
+  if (getOpenerSharedHost()) return;
   if (saveTimer) {
     window.clearTimeout(saveTimer);
     saveTimer = 0;
@@ -237,6 +241,9 @@ const LEGACY_TOP_LEVEL_GRID_KEYS: ReadonlyArray<keyof PersistedAppState> = [
 ];
 
 export function patchPersistedState(partial: Partial<PersistedAppState>): void {
+  // Linked child windows (`overlay-*` / `dock-*`) must never write directly to localStorage
+  // because their module-local `cachedState` would clobber `main`'s authoritative state.
+  if (getOpenerSharedHost()) return;
   const current = loadPersistedState();
   const next: PersistedAppState = { ...current, ...partial };
   // Once gridItems/gridDocks are persisted, stop keeping redundant legacy single-grid top-level keys

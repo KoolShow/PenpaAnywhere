@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import addSvg from '@material-symbols/svg-400/rounded/add.svg?raw';
+import anchorSvg from '@material-symbols/svg-400/rounded/anchor.svg?raw';
 import arrowDownwardSvg from '@material-symbols/svg-400/rounded/arrow_downward.svg?raw';
 import arrowForwardSvg from '@material-symbols/svg-400/rounded/arrow_forward.svg?raw';
 import arrowUpwardSvg from '@material-symbols/svg-400/rounded/arrow_upward.svg?raw';
@@ -40,6 +41,7 @@ import visibilityOffSvg from '@material-symbols/svg-400/rounded/visibility_off.s
 
 const ICONS = {
   add: addSvg,
+  anchor: anchorSvg,
   arrow_downward: arrowDownwardSvg,
   arrow_forward: arrowForwardSvg,
   arrow_upward: arrowUpwardSvg,

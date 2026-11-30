@@ -1,5 +1,7 @@
+use crate::monitors::MonitorDescriptor;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tauri::{window::Color, Emitter, PhysicalPosition, PhysicalSize, Theme, WebviewWindow};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -34,15 +36,10 @@ pub struct Point2D {
     pub y: f64,
 }
 
-#[derive(Debug, Default)]
-pub struct HitState {
-    pub is_overlay_mode: bool,
-    pub always_on_top: bool,
-    pub window_theme_mode: String,
-    pub window_is_dark: bool,
+#[derive(Debug, Clone, Default)]
+pub struct ViewportHitState {
     pub auto_passthrough: bool,
     pub force_click_through: bool,
-    pub drag_active: bool,
     pub initialized: bool,
     pub bar_rect: HitRect,
     pub dock_rect: HitRect,
@@ -50,13 +47,56 @@ pub struct HitState {
     pub quads: Vec<Vec<Point2D>>,
     pub gizmo_quad: Option<Vec<Point2D>>,
     pub last_ignore: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveSurfaceDrag {
+    pub label: String,
+    pub cursor_start: (i32, i32),
+    pub win_start: (i32, i32),
+    pub logical_w: f64,
+    pub logical_h: f64,
+    pub last_desktop_pos: (i32, i32),
+    pub last_desktop_size: (u32, u32),
+}
+
+#[derive(Debug, Clone)]
+pub struct WindowAttachment {
+    pub target_id: String,
+    pub window_handle: u64,
+    pub last_rect: (i32, i32, i32, i32),
+    pub last_visible: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct HitState {
+    pub is_overlay_mode: bool,
+    pub always_on_top: bool,
+    pub multi_monitor_enabled: bool,
+    pub launch_monitor_id: Option<String>,
+    pub main_monitor_id: Option<String>,
+    pub monitors: Vec<MonitorDescriptor>,
+    /// `monitor_id -> window_label` for active secondary overlay viewports (`overlay-*`).
+    pub secondary_overlays: HashMap<String, String>,
+    /// `surface_id -> window_label` for active linked native dock windows (`dock-*`).
+    pub dock_windows: HashMap<String, String>,
+    pub window_theme_mode: String,
+    pub window_is_dark: bool,
+    pub drag_active: bool,
+    /// Per-viewport hit-test state keyed by Tauri window label (`"main"` and `"overlay-*"`).
+    pub viewports: HashMap<String, ViewportHitState>,
+    pub active_surface_drag: Option<ActiveSurfaceDrag>,
+    /// `target_id -> WindowAttachment` for elements attached to underlying OS windows.
+    pub window_attachments: HashMap<String, WindowAttachment>,
     pub saved_normal_bounds: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
 }
 
 pub struct AppOverlayState(pub Arc<Mutex<HitState>>);
 
-pub fn lock_state_overlay(state: &Arc<Mutex<HitState>>) -> bool {
-    state.lock().map(|g| g.is_overlay_mode).unwrap_or(true)
+pub fn lock_hit_state(state: &Arc<Mutex<HitState>>) -> Result<MutexGuard<'_, HitState>, String> {
+    state
+        .lock()
+        .map_err(|_| "overlay state lock poisoned".to_string())
 }
 
 pub fn apply_ignore_cursor(window: &WebviewWindow, ignore: bool) {

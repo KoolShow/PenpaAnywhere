@@ -1,5 +1,8 @@
+use crate::monitors::MonitorDescriptor;
 use crate::state::{HitRect, Point2D, SafeAreaInsets, TaskbarAutoHideEdge};
 use tauri::{Emitter, PhysicalPosition, PhysicalSize, WebviewWindow};
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, LogicalSize};
 
 pub fn point_in_rect_padded(px: f64, py: f64, r: &HitRect, pad: f64) -> bool {
     r.w > 0.0
@@ -178,9 +181,51 @@ pub fn current_autohide_taskbar_edge() -> TaskbarAutoHideEdge {
     }
 }
 
-pub fn read_window_safe_area_insets(window: &WebviewWindow, is_overlay: bool) -> SafeAreaInsets {
+pub fn apply_window_rect(window: &WebviewWindow, x: i32, y: i32, w: u32, h: u32) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window.set_position(LogicalPosition::new(x as f64, y as f64));
+        let _ = window.set_size(LogicalSize::new(w as f64, h as f64));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // On Windows mixed-DPI monitors, set_position may trigger WM_DPICHANGED which rescales
+        // the window; re-anchoring position after set_size locks exact physical pixels.
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+        let _ = window.set_size(PhysicalSize::new(w, h));
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+}
+
+pub fn compute_monitor_safe_insets(monitor: &MonitorDescriptor, is_overlay: bool) -> SafeAreaInsets {
     if !is_overlay {
         return SafeAreaInsets::default();
+    }
+    let ((win_x, win_y), (win_w, win_h)) = compute_overlay_window_bounds(
+        (monitor.desktop_rect.x, monitor.desktop_rect.y),
+        (monitor.desktop_rect.w, monitor.desktop_rect.h),
+        current_autohide_taskbar_edge(),
+        cfg!(windows),
+    );
+    compute_work_area_insets(
+        (win_x, win_y),
+        (win_w, win_h),
+        (monitor.work_area.x, monitor.work_area.y),
+        (monitor.work_area.w, monitor.work_area.h),
+        monitor.scale,
+    )
+}
+
+pub fn read_window_safe_area_insets(
+    window: &WebviewWindow,
+    is_overlay: bool,
+    monitor_hint: Option<&MonitorDescriptor>,
+) -> SafeAreaInsets {
+    if !is_overlay {
+        return SafeAreaInsets::default();
+    }
+    if let Some(m) = monitor_hint {
+        return compute_monitor_safe_insets(m, true);
     }
     let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else {
         return SafeAreaInsets::default();
@@ -209,9 +254,29 @@ pub fn read_window_safe_area_insets(window: &WebviewWindow, is_overlay: bool) ->
     )
 }
 
-pub fn emit_safe_area_insets(window: &WebviewWindow, is_overlay: bool) {
-    let insets = read_window_safe_area_insets(window, is_overlay);
-    let _ = window.emit("safe-area-insets-changed", insets);
+pub fn emit_safe_area_insets(
+    window: &WebviewWindow,
+    is_overlay: bool,
+    monitor_hint: Option<&MonitorDescriptor>,
+) {
+    let insets = read_window_safe_area_insets(window, is_overlay, monitor_hint);
+    let _ = window.emit_to(window.label(), "safe-area-insets-changed", insets);
+    if window.label() != "main" {
+        let _ = window.emit_to(
+            "main",
+            "safe-area-insets-for",
+            (window.label().to_string(), insets),
+        );
+    }
+}
+
+pub fn target_overlay_bounds_for_monitor(monitor: &MonitorDescriptor) -> ((i32, i32), (u32, u32)) {
+    compute_overlay_window_bounds(
+        (monitor.desktop_rect.x, monitor.desktop_rect.y),
+        (monitor.desktop_rect.w, monitor.desktop_rect.h),
+        current_autohide_taskbar_edge(),
+        cfg!(windows),
+    )
 }
 
 pub fn target_overlay_bounds_for_window(window: &WebviewWindow) -> Option<((i32, i32), (u32, u32))> {
@@ -228,14 +293,50 @@ pub fn target_overlay_bounds_for_window(window: &WebviewWindow) -> Option<((i32,
     ))
 }
 
-pub fn fit_overlay_window_to_monitor(window: &WebviewWindow) {
+pub fn fit_overlay_window_to_monitor(
+    window: &WebviewWindow,
+    monitor_hint: Option<&MonitorDescriptor>,
+) {
+    if let Some(m) = monitor_hint {
+        let ((x, y), (w, h)) = target_overlay_bounds_for_monitor(m);
+        apply_window_rect(window, x, y, w, h);
+        return;
+    }
     if let Some(((x, y), (w, h))) = target_overlay_bounds_for_window(window) {
         let _ = window.set_position(PhysicalPosition::new(x, y));
         let _ = window.set_size(PhysicalSize::new(w, h));
     }
 }
 
-pub fn refit_overlay_if_mismatched(window: &WebviewWindow) -> bool {
+pub fn refit_overlay_if_mismatched(
+    window: &WebviewWindow,
+    monitor_hint: Option<&MonitorDescriptor>,
+) -> bool {
+    if let Some(m) = monitor_hint {
+        let ((tx, ty), (tw, th)) = target_overlay_bounds_for_monitor(m);
+        let need = match (window.inner_position(), window.inner_size()) {
+            (Ok(p), Ok(s)) => {
+                #[cfg(target_os = "macos")]
+                let (ax, ay, aw, ah) = {
+                    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+                    (
+                        (p.x as f64 / scale).round() as i32,
+                        (p.y as f64 / scale).round() as i32,
+                        (s.width as f64 / scale).round() as u32,
+                        (s.height as f64 / scale).round() as u32,
+                    )
+                };
+                #[cfg(not(target_os = "macos"))]
+                let (ax, ay, aw, ah) = (p.x, p.y, s.width, s.height);
+                overlay_bounds_need_refit((ax, ay), (aw, ah), (tx, ty), (tw, th))
+            }
+            _ => true,
+        };
+        if need {
+            apply_window_rect(window, tx, ty, tw, th);
+        }
+        return need;
+    }
     let Some(((tx, ty), (tw, th))) = target_overlay_bounds_for_window(window) else {
         return false;
     };
@@ -309,7 +410,26 @@ pub fn bounds_intersect_available_monitor_work_area(
     false
 }
 
-pub fn fit_normal_window_to_monitor(window: &WebviewWindow) {
+pub fn fit_normal_window_to_monitor(
+    window: &WebviewWindow,
+    monitor_hint: Option<&MonitorDescriptor>,
+) {
+    if let Some(m) = monitor_hint {
+        let work = m.work_area;
+        let scale = m.scale.max(0.5);
+        let target_w = ((1280.0 * scale).round() as u32)
+            .min((work.w as f64 * 0.85).round() as u32)
+            .max(640)
+            .min(work.w.max(320));
+        let target_h = ((820.0 * scale).round() as u32)
+            .min((work.h as f64 * 0.82).round() as u32)
+            .max(480)
+            .min(work.h.max(240));
+        let x = work.x + ((work.w.saturating_sub(target_w)) / 2) as i32;
+        let y = work.y + ((work.h.saturating_sub(target_h)) / 2) as i32;
+        apply_window_rect(window, x, y, target_w, target_h);
+        return;
+    }
     if let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) {
         let work = monitor.work_area();
         let pos = work.position;

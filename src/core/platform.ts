@@ -1,3 +1,5 @@
+import { getOpenerSharedHost, invokeTauri } from './sharedHost';
+
 export type RuntimePlatform = 'tauri' | 'android-overlay' | 'android-app' | 'web';
 
 export interface SystemGestureExclusionRect {
@@ -97,9 +99,10 @@ export async function setOsWindowTheme(
   dark: boolean,
 ): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
+  // Linked child windows (`overlay-*` / `dock-*`) are always transparent; only `main` updates OS window theme.
+  if (getOpenerSharedHost()) return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_window_theme', { mode, dark });
+    await invokeTauri('set_window_theme', { mode, dark });
   } catch {
     // non-fatal
   }
@@ -162,20 +165,22 @@ export async function openExternalLink(url: string): Promise<void> {
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('open_external_url', { url: trimmed });
+      await invokeTauri('open_external_url', { url: trimmed });
       return;
-    } catch {
-      // fall through
+    } catch (err) {
+      console.warn('[PenpaAnywhere] open_external_url failed:', err);
+      return;
     }
-  } else if (platform === 'android-overlay' || platform === 'android-app') {
+  }
+  if (platform === 'android-overlay' || platform === 'android-app') {
     try {
       if (window.AndroidOverlay?.openExternalUrl) {
         window.AndroidOverlay.openExternalUrl(trimmed);
         return;
       }
-    } catch {
-      // fall through
+    } catch (err) {
+      console.warn('[PenpaAnywhere] Android openExternalUrl failed:', err);
+      return;
     }
   }
   window.open(trimmed, '_blank', 'noopener,noreferrer');
@@ -189,8 +194,7 @@ export async function saveDownloadedFile(
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const savedName = await invoke<string>('save_download_file', {
+      const savedName = await invokeTauri<string>('save_download_file', {
         filename,
         base64Data,
       });
@@ -236,8 +240,7 @@ export async function setOsClickThrough(ignore: boolean): Promise<void> {
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('set_click_through', { ignore });
+      await invokeTauri('set_click_through', { ignore });
     } catch (err) {
       console.warn('[PenpaAnywhere] Tauri set_click_through failed:', err);
     }
@@ -253,8 +256,7 @@ export async function setOsClickThrough(ignore: boolean): Promise<void> {
 export async function setOsAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_always_on_top', { alwaysOnTop });
+    await invokeTauri('set_always_on_top', { alwaysOnTop });
   } catch (err) {
     console.warn('[PenpaAnywhere] Tauri set_always_on_top failed:', err);
   }
@@ -263,8 +265,7 @@ export async function setOsAlwaysOnTop(alwaysOnTop: boolean): Promise<void> {
 export async function setOsFullscreenOverlay(overlay: boolean): Promise<void> {
   if (detectPlatform() !== 'tauri') return;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('set_overlay_window_mode', { overlay });
+    await invokeTauri('set_overlay_window_mode', { overlay });
   } catch (err) {
     console.warn('[PenpaAnywhere] Tauri set_overlay_window_mode failed:', err);
   }
@@ -283,8 +284,7 @@ export async function closeOverlayApp(): Promise<void> {
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      await invoke('close_app');
+      await invokeTauri('close_app');
     } catch (err) {
       console.warn('[PenpaAnywhere] Tauri close_app failed:', err);
     }
@@ -330,8 +330,7 @@ export async function getIsDebugBuild(): Promise<boolean> {
   const platform = detectPlatform();
   if (platform === 'tauri') {
     try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      cachedDebugBuild = Boolean(await invoke<boolean>('is_debug_build'));
+      cachedDebugBuild = Boolean(await invokeTauri<boolean>('is_debug_build'));
       return cachedDebugBuild;
     } catch {
       cachedDebugBuild = false;
@@ -351,11 +350,14 @@ export async function getIsDebugBuild(): Promise<boolean> {
   return cachedDebugBuild;
 }
 
-export async function toggleOsDevtools(): Promise<boolean> {
+export async function toggleOsDevtools(targetLabel?: string): Promise<boolean> {
   if (detectPlatform() !== 'tauri') return false;
   try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    return Boolean(await invoke<boolean>('toggle_devtools'));
+    return Boolean(
+      await invokeTauri<boolean>('toggle_devtools', {
+        targetLabel: targetLabel ?? null,
+      }),
+    );
   } catch {
     return false;
   }

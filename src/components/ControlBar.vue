@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { setAndroidKeyboardFocusable, type RuntimePlatform } from '../core/platform';
 import type { WorkspaceMode } from '../core/world';
 import { canDeleteSingleTarget, type SelectableTarget } from '../core/canvasItems';
-import { loadPersistedState, patchPersistedState, type ButtonDisplayMode } from '../core/storage';
+import { loadPersistedState, patchPersistedState, type ButtonDisplayMode, type PersistedBarState } from '../core/storage';
+import type { UnavailableReasonKey } from '../core/unavailable';
 import { safeAreaInsets } from '../core/safeArea';
 import { currentLocale, formatMessage, messages } from '../core/i18n';
 import { beginGlobalDrag, endGlobalDrag, tryCapturePointer, tryReleasePointer } from '../core/dragGuard';
@@ -11,13 +12,7 @@ import MdIcon, { type MdIconName } from './MdIcon.vue';
 import MdActionBtn from './MdActionBtn.vue';
 
 export type BackdropMode = WorkspaceMode;
-export type UnavailableReasonKey =
-  | 'multiplyOverlay'
-  | 'overlayWeb'
-  | 'screenUnsupported'
-  | 'clickThroughUnavailable'
-  | 'dynamicColorUnavailable'
-  | 'penpaCloneUnsupported';
+export type { UnavailableReasonKey };
 
 const props = defineProps<{
   platform: RuntimePlatform;
@@ -33,6 +28,9 @@ const props = defineProps<{
   buttonDisplayMode: ButtonDisplayMode;
   globalScale: number;
   showUnavailableOptions: boolean;
+  initialBarOverride?: PersistedBarState | null;
+  delegatePersistence?: boolean;
+  attachedTargets?: Record<string, string>;
 }>();
 
 const emit = defineEmits<{
@@ -48,6 +46,7 @@ const emit = defineEmits<{
   (e: 'toggle-lock', id: string): void;
   (e: 'toggle-passthrough', id: string): void;
   (e: 'toggle-dock', id: string): void;
+  (e: 'detach-element', id: string): void;
   (e: 'move-up', id: string): void;
   (e: 'move-down', id: string): void;
   (e: 'reorder-element', id: string, targetDisplayIndex: number): void;
@@ -56,26 +55,38 @@ const emit = defineEmits<{
   (e: 'open-settings'): void;
   (e: 'close-overlay'): void;
   (e: 'bounds-change', rect: { x: number; y: number; w: number; h: number }): void;
+  (e: 'bar-state-change', state: PersistedBarState): void;
+  (e: 'bar-interaction-lock', locked: boolean): void;
 }>();
 
 const barEl = ref<HTMLElement | null>(null);
 const barRowEl = ref<HTMLElement | null>(null);
 const layersScrollEl = ref<HTMLElement | null>(null);
 const barRowScrollable = ref(false);
-const savedBar = loadPersistedState().bar;
-const compact = ref(savedBar?.compact ?? false);
+const initialSavedBar =
+  props.initialBarOverride ?? (props.delegatePersistence ? undefined : loadPersistedState().bar);
+const compact = ref(initialSavedBar?.compact ?? false);
 const editingId = ref<string | null>(null);
 const editingValue = ref('');
 let renameInputEl: HTMLInputElement | null = null;
 let renameReturnEl: HTMLElement | null = null;
 const initSafe = safeAreaInsets.value;
-const hasSavedBarRatio =
-  typeof savedBar?.xRatio === 'number' &&
-  Number.isFinite(savedBar.xRatio) &&
-  typeof savedBar?.yRatio === 'number' &&
-  Number.isFinite(savedBar.yRatio);
-let appliedSavedBarRatio =
-  hasSavedBarRatio && window.innerWidth > 1 && window.innerHeight > 1;
+
+function extractSavedRatio(
+  st: PersistedBarState | null | undefined,
+): { xRatio: number; yRatio: number } | null {
+  if (
+    typeof st?.xRatio === 'number' &&
+    Number.isFinite(st.xRatio) &&
+    typeof st?.yRatio === 'number' &&
+    Number.isFinite(st.yRatio)
+  ) {
+    return { xRatio: st.xRatio, yRatio: st.yRatio };
+  }
+  return null;
+}
+
+let savedBarRatio = extractSavedRatio(initialSavedBar);
 
 function setRenameInputRef(el: HTMLInputElement | null) {
   renameInputEl = el;
@@ -140,22 +151,22 @@ function onLayerRowKeyDown(e: KeyboardEvent, el: SelectableTarget) {
 
 const pos = ref({
   x:
-    appliedSavedBarRatio && typeof savedBar?.xRatio === 'number'
+    savedBarRatio && window.innerWidth > 1
       ? Math.max(
           initSafe.left + 4,
           Math.min(
             Math.max(initSafe.left + 4, window.innerWidth - initSafe.right - 100),
-            savedBar.xRatio * window.innerWidth,
+            savedBarRatio.xRatio * window.innerWidth,
           ),
         )
       : initSafe.left + 8,
   y:
-    appliedSavedBarRatio && typeof savedBar?.yRatio === 'number'
+    savedBarRatio && window.innerHeight > 1
       ? Math.max(
           initSafe.top + 4,
           Math.min(
             Math.max(initSafe.top + 4, window.innerHeight - initSafe.bottom - 44),
-            savedBar.yRatio * window.innerHeight,
+            savedBarRatio.yRatio * window.innerHeight,
           ),
         )
       : initSafe.top + 8,
@@ -175,6 +186,21 @@ watch(layersPanelOpen, (open) => {
     finishLayerDrag(false);
   }
 });
+
+watch(editingId, (id) => {
+  emit('bar-interaction-lock', Boolean(id));
+});
+
+watch(
+  () => props.initialBarOverride,
+  (next) => {
+    if (!next || dragMoved) return;
+    const ratio = extractSavedRatio(next);
+    if (ratio) savedBarRatio = ratio;
+    if (typeof next.compact === 'boolean') compact.value = next.compact;
+    requestAnimationFrame(clampBarToViewport);
+  },
+);
 
 watch(
   () => props.fullCanvasEnabled,
@@ -219,13 +245,19 @@ function persistBarState() {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   if (vw <= 1 || vh <= 1) return;
-  patchPersistedState({
-    bar: {
-      xRatio: pos.value.x / vw,
-      yRatio: pos.value.y / vh,
-      compact: compact.value,
-    },
-  });
+  savedBarRatio = {
+    xRatio: pos.value.x / vw,
+    yRatio: pos.value.y / vh,
+  };
+  const nextState: PersistedBarState = {
+    xRatio: savedBarRatio.xRatio,
+    yRatio: savedBarRatio.yRatio,
+    compact: compact.value,
+  };
+  emit('bar-state-change', nextState);
+  if (!props.delegatePersistence) {
+    patchPersistedState({ bar: nextState });
+  }
 }
 
 function getSafeDragLimits() {
@@ -248,13 +280,14 @@ function clampBarToViewport() {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   if (vw <= 1 || vh <= 1) return;
-  if (!appliedSavedBarRatio && hasSavedBarRatio) {
-    appliedSavedBarRatio = true;
-    if (typeof savedBar?.xRatio === 'number' && Number.isFinite(savedBar.xRatio)) {
-      pos.value.x = savedBar.xRatio * vw;
-    }
-    if (typeof savedBar?.yRatio === 'number' && Number.isFinite(savedBar.yRatio)) {
-      pos.value.y = savedBar.yRatio * vh;
+  if (!dragMoved) {
+    if (savedBarRatio) {
+      pos.value.x = savedBarRatio.xRatio * vw;
+      pos.value.y = savedBarRatio.yRatio * vh;
+    } else {
+      const safe = safeAreaInsets.value;
+      pos.value.x = safe.left + 8;
+      pos.value.y = safe.top + 8;
     }
   }
   const { minX, minY, maxX, maxY } = getSafeDragLimits();
@@ -337,6 +370,7 @@ function finishBarDrag(persist: boolean) {
   dragCapturedEl = null;
   if (wasMoved) {
     endGlobalDrag();
+    emit('bar-interaction-lock', Boolean(editingId.value));
     reportBounds();
     if (persist) persistBarState();
     window.setTimeout(() => {
@@ -475,6 +509,7 @@ function onWindowBarPointerMove(e: PointerEvent) {
     suppressNextClick = true;
     dragCapturedEl = tryCapturePointer(barEl.value, e.pointerId);
     beginGlobalDrag();
+    emit('bar-interaction-lock', true);
   }
 
   e.preventDefault();
@@ -546,6 +581,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   finishBarDrag(false);
   finishLayerDrag(false);
+  emit('bar-interaction-lock', false);
+  emit('bounds-change', { x: 0, y: 0, w: 0, h: 0 });
   if (layerDragSuppressTimer !== null) {
     window.clearTimeout(layerDragSuppressTimer);
     layerDragSuppressTimer = null;
@@ -786,7 +823,19 @@ onBeforeUnmount(() => {
                     @focus="setAndroidKeyboardFocusable(true)"
                     @blur="commitRename(false)"
                   />
-                  <span v-else class="ac-layer-name">{{ displayLabel(el) }}</span>
+                  <div v-else class="ac-layer-name-wrap">
+                    <span class="ac-layer-name">{{ displayLabel(el) }}</span>
+                    <button
+                      v-if="attachedTargets?.[el.id]"
+                      type="button"
+                      class="ac-icon-btn xs active ac-layer-attach-btn"
+                      :title="formatMessage(messages.stage.attachedTitle, { title: attachedTargets[el.id] })"
+                      :aria-label="formatMessage(messages.stage.attachedTitle, { title: attachedTargets[el.id] })"
+                      @click.stop="emit('detach-element', el.id)"
+                    >
+                      <MdIcon name="anchor" :size="13" />
+                    </button>
+                  </div>
                 </td>
                 <td class="col-act" @click.stop>
                   <button
@@ -1272,17 +1321,32 @@ onBeforeUnmount(() => {
   color: var(--md-sys-color-primary);
 }
 
+.ac-layer-name-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  max-width: 126px;
+}
+
 .ac-layer-name {
   display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   height: 24px;
   line-height: 24px;
-  max-width: 126px;
   font-size: 11px;
   font-weight: 500;
   color: var(--md-sys-color-on-surface);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.ac-layer-attach-btn {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
 }
 
 .ac-layer-rename-input {

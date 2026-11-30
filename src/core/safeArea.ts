@@ -1,4 +1,6 @@
 import { ref } from 'vue';
+import { getOpenerSharedHost } from './sharedHost';
+import { getExpectedWindowLabel } from './windowRole';
 
 export interface SafeAreaInsets {
   top: number;
@@ -109,6 +111,26 @@ export function initSafeAreaBridge(): void {
   // 2. Tauri Desktop (Windows / macOS): read work-area taskbar/dock insets & subscribe to updates
   if (window.__TAURI_INTERNALS__) {
     void (async () => {
+      const opener = getOpenerSharedHost();
+      if (opener) {
+        const myLabel = getExpectedWindowLabel();
+        const unsub = opener.subscribeSafeArea(myLabel, (insets) => {
+          applySafeAreaInsets(insets, true);
+        });
+        window.addEventListener('pagehide', unsub, { once: true });
+        try {
+          const initial = await opener.invokeCommand<SafeAreaInsets>('get_safe_area_insets', {
+            targetLabel: myLabel,
+          });
+          if (initial) {
+            applySafeAreaInsets(initial, true);
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       try {
         const { invoke } = await import('@tauri-apps/api/core');
         const initial = await invoke<SafeAreaInsets>('get_safe_area_insets');
@@ -119,8 +141,8 @@ export function initSafeAreaBridge(): void {
         // ignore if command unavailable
       }
       try {
-        const { listen } = await import('@tauri-apps/api/event');
-        await listen<SafeAreaInsets>('safe-area-insets-changed', (ev) => {
+        const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+        await getCurrentWebviewWindow().listen<SafeAreaInsets>('safe-area-insets-changed', (ev) => {
           if (ev.payload) {
             applySafeAreaInsets(ev.payload, true);
           }

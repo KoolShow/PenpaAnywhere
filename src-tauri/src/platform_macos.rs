@@ -1,13 +1,415 @@
-use crate::geometry::{
-    emit_safe_area_insets, point_in_quad_padded, point_in_rect_padded, point_on_quad_border,
-    read_window_safe_area_insets, refit_overlay_if_mismatched,
+use crate::attachment::{
+    evaluate_window_attachments, AttachedWindowInfo, WindowTrackProbe,
 };
-use crate::state::{apply_ignore_cursor, handle_system_theme_update, HitState, SafeAreaInsets};
+use crate::monitors::{find_monitor_for_point, DesktopRect, MonitorDescriptor};
+use crate::state::{handle_system_theme_update, HitState};
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
-use tauri::{Emitter, WebviewWindow};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, WebviewWindow};
+
+pub fn read_cursor_desktop_pos() -> Option<(f64, f64)> {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *const c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe {
+        let ev = CGEventCreate(std::ptr::null());
+        if ev.is_null() {
+            return None;
+        }
+        let loc = CGEventGetLocation(ev);
+        CFRelease(ev);
+        Some((loc.x, loc.y))
+    }
+}
+
+pub fn is_any_mouse_button_down() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    }
+
+    const K_COMBINED_SESSION_STATE: i32 = 0;
+    unsafe {
+        CGEventSourceButtonState(K_COMBINED_SESSION_STATE, 0)
+            || CGEventSourceButtonState(K_COMBINED_SESSION_STATE, 1)
+            || CGEventSourceButtonState(K_COMBINED_SESSION_STATE, 2)
+    }
+}
+
+pub fn detect_launch_monitor_id(monitors: &[MonitorDescriptor]) -> Option<String> {
+    let (cx, cy) = read_cursor_desktop_pos()?;
+    find_monitor_for_point(monitors, cx.round() as i32, cy.round() as i32).map(|m| m.id)
+}
+
+pub fn raise_window_no_activate(window: &WebviewWindow, always_on_top: bool) {
+    let win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        let _ = win.set_always_on_top(always_on_top);
+        if let Ok(ns_win) = win.ns_window() {
+            #[link(name = "objc")]
+            extern "C" {
+                fn sel_registerName(name: *const c_char) -> *const c_void;
+                fn objc_msgSend();
+            }
+            unsafe {
+                let sel = sel_registerName(b"orderFront:\0".as_ptr().cast());
+                let send: extern "C" fn(*mut c_void, *const c_void, *mut c_void) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                send(ns_win, sel, std::ptr::null_mut());
+            }
+        }
+    });
+}
+
+mod window_track {
+    use super::{AttachedWindowInfo, DesktopRect, WindowTrackProbe};
+    use std::ffi::{c_char, c_void, CStr};
+
+    type CFTypeRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFTypeID = usize;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGRectMakeWithDictionaryRepresentation(
+            dict: CFDictionaryRef,
+            rect: *mut CGRect,
+        ) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> CFTypeRef;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFStringCreateWithCString(
+            alloc: CFAllocatorRef,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> CFStringRef;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+        fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+        fn CFNumberGetTypeID() -> CFTypeID;
+        fn CFStringGetTypeID() -> CFTypeID;
+        fn CFBooleanGetTypeID() -> CFTypeID;
+        fn CFNumberGetValue(number: CFTypeRef, the_type: isize, value_ptr: *mut c_void) -> bool;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    unsafe fn make_cf_str(cstr: &'static [u8]) -> CFStringRef {
+        CFStringCreateWithCString(
+            std::ptr::null(),
+            cstr.as_ptr().cast(),
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    }
+
+    unsafe fn dict_get_i32(dict: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        if CFNumberGetValue(val, K_CF_NUMBER_SINT32_TYPE, (&mut out as *mut i32).cast()) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_get_i64(dict: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: i64 = 0;
+        if CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&mut out as *mut i64).cast()) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_get_f64(dict: CFDictionaryRef, key: CFStringRef) -> Option<f64> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: f64 = 0.0;
+        if CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut out as *mut f64).cast()) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_get_bool(dict: CFDictionaryRef, key: CFStringRef) -> Option<bool> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() {
+            return None;
+        }
+        let tid = CFGetTypeID(val);
+        if tid == CFBooleanGetTypeID() {
+            Some(CFBooleanGetValue(val))
+        } else if tid == CFNumberGetTypeID() {
+            let mut out: i32 = 0;
+            if CFNumberGetValue(val, K_CF_NUMBER_SINT32_TYPE, (&mut out as *mut i32).cast()) {
+                Some(out != 0)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_get_string(dict: CFDictionaryRef, key: CFStringRef) -> Option<String> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() || CFGetTypeID(val) != CFStringGetTypeID() {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        if CFStringGetCString(
+            val,
+            buf.as_mut_ptr().cast(),
+            buf.len() as isize,
+            K_CF_STRING_ENCODING_UTF8,
+        ) {
+            CStr::from_ptr(buf.as_ptr().cast())
+                .to_str()
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    }
+
+    unsafe fn dict_get_rect(dict: CFDictionaryRef, key: CFStringRef) -> Option<(i32, i32, i32, i32)> {
+        let val = CFDictionaryGetValue(dict, key);
+        if val.is_null() {
+            return None;
+        }
+        let mut rect = CGRect::default();
+        if !CGRectMakeWithDictionaryRepresentation(val, &mut rect) {
+            return None;
+        }
+        let w = rect.size.width.round() as i32;
+        let h = rect.size.height.round() as i32;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((
+            rect.origin.x.round() as i32,
+            rect.origin.y.round() as i32,
+            w,
+            h,
+        ))
+    }
+
+    pub fn find_underlying_window_at(px: i32, py: i32) -> Option<AttachedWindowInfo> {
+        let self_pid = std::process::id() as i32;
+        unsafe {
+            let list = CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            );
+            if list.is_null() {
+                return None;
+            }
+            let k_num = make_cf_str(b"kCGWindowNumber\0");
+            let k_pid = make_cf_str(b"kCGWindowOwnerPID\0");
+            let k_layer = make_cf_str(b"kCGWindowLayer\0");
+            let k_alpha = make_cf_str(b"kCGWindowAlpha\0");
+            let k_bounds = make_cf_str(b"kCGWindowBounds\0");
+            let k_owner = make_cf_str(b"kCGWindowOwnerName\0");
+            let k_name = make_cf_str(b"kCGWindowName\0");
+
+            let count = CFArrayGetCount(list);
+            let mut found: Option<AttachedWindowInfo> = None;
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(list, i);
+                if dict.is_null() {
+                    continue;
+                }
+                let pid = dict_get_i32(dict, k_pid).unwrap_or(0);
+                if pid <= 0 || pid == self_pid {
+                    continue;
+                }
+                let layer = dict_get_i32(dict, k_layer).unwrap_or(0);
+                if layer != 0 {
+                    continue;
+                }
+                let alpha = dict_get_f64(dict, k_alpha).unwrap_or(1.0);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let Some((x, y, w, h)) = dict_get_rect(dict, k_bounds) else {
+                    continue;
+                };
+                if w < 24 || h < 24 {
+                    continue;
+                }
+                if px < x || px >= x + w || py < y || py >= y + h {
+                    continue;
+                }
+                let Some(win_num) = dict_get_i64(dict, k_num).filter(|&n| n > 0) else {
+                    continue;
+                };
+                let title = dict_get_string(dict, k_name)
+                    .or_else(|| dict_get_string(dict, k_owner))
+                    .unwrap_or_else(|| "Window".to_string());
+                found = Some(AttachedWindowInfo {
+                    handle: win_num as u64,
+                    title,
+                    rect: DesktopRect {
+                        x,
+                        y,
+                        w: w as u32,
+                        h: h as u32,
+                    },
+                });
+                break;
+            }
+
+            for k in [k_num, k_pid, k_layer, k_alpha, k_bounds, k_owner, k_name] {
+                if !k.is_null() {
+                    CFRelease(k);
+                }
+            }
+            CFRelease(list);
+            found
+        }
+    }
+
+    pub fn query_tracked_window(handle: u64) -> WindowTrackProbe {
+        let Ok(win_id) = u32::try_from(handle) else {
+            return WindowTrackProbe::Closed;
+        };
+        unsafe {
+            let list = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPTION_INCLUDING_WINDOW, win_id);
+            if list.is_null() {
+                return WindowTrackProbe::Closed;
+            }
+            let count = CFArrayGetCount(list);
+            if count <= 0 {
+                CFRelease(list);
+                return WindowTrackProbe::Closed;
+            }
+            let dict = CFArrayGetValueAtIndex(list, 0);
+            if dict.is_null() {
+                CFRelease(list);
+                return WindowTrackProbe::Closed;
+            }
+            let k_bounds = make_cf_str(b"kCGWindowBounds\0");
+            let k_onscreen = make_cf_str(b"kCGWindowIsOnscreen\0");
+            let onscreen = dict_get_bool(dict, k_onscreen).unwrap_or(true);
+            let res = if !onscreen {
+                WindowTrackProbe::HiddenOrMinimized
+            } else if let Some((x, y, w, h)) = dict_get_rect(dict, k_bounds) {
+                WindowTrackProbe::Alive { x, y, w, h }
+            } else {
+                WindowTrackProbe::HiddenOrMinimized
+            };
+            if !k_bounds.is_null() {
+                CFRelease(k_bounds);
+            }
+            if !k_onscreen.is_null() {
+                CFRelease(k_onscreen);
+            }
+            CFRelease(list);
+            res
+        }
+    }
+}
+
+pub fn find_underlying_window_at(px: i32, py: i32) -> Option<AttachedWindowInfo> {
+    window_track::find_underlying_window_at(px, py)
+}
+
+pub fn query_tracked_window(handle: u64) -> WindowTrackProbe {
+    window_track::query_tracked_window(handle)
+}
+
+/// Adaptive polling attachment tracker for macOS (decoupled from the cursor hit-test loop).
+/// Polls at ~80ms when stationary and boosts to ~16ms while any tracked window is moving.
+pub fn spawn_macos_attachment_tracker(
+    app: AppHandle,
+    state: Arc<Mutex<HitState>>,
+    running: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        let mut last_active = Instant::now();
+        while running.load(Ordering::Acquire) {
+            if evaluate_window_attachments(&app, &state, &running) {
+                last_active = Instant::now();
+            }
+            let sleep_ms = if last_active.elapsed() < Duration::from_millis(500) {
+                16
+            } else {
+                80
+            };
+            thread::sleep(Duration::from_millis(sleep_ms));
+        }
+    });
+}
 
 pub fn read_macos_accent_hex() -> Option<String> {
     type CFTypeRef = *const c_void;
@@ -304,168 +706,6 @@ pub fn spawn_macos_theme_watcher(window: WebviewWindow, state: Arc<Mutex<HitStat
                 CFRelease(theme_name);
             }
             CFRunLoopRun();
-        }
-    });
-}
-
-pub fn spawn_macos_overlay_poller(window: WebviewWindow, state: Arc<Mutex<HitState>>) {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGEventCreate(source: *const c_void) -> *const c_void;
-        fn CGEventGetLocation(event: *const c_void) -> CGPoint;
-        fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFRelease(cf: *const c_void);
-    }
-
-    const K_COMBINED_SESSION_STATE: i32 = 0;
-
-    thread::spawn(move || {
-        let mut last_emitted_cursor: (f64, f64) = (-10000.0, -10000.0);
-        let mut last_safe_insets: Option<SafeAreaInsets> = None;
-        let mut last_monitor_sig: Option<((i32, i32), (u32, u32))> = None;
-        let mut safe_check_ticks: u32 = 0;
-
-        loop {
-            thread::sleep(Duration::from_millis(25));
-
-            let (
-                is_overlay,
-                initialized,
-                auto_enabled,
-                force_ct,
-                drag_active,
-                bar_rect,
-                dock_rect,
-                ui_rects,
-                quads,
-                gizmo_quad,
-                last_ignore,
-            ) = {
-                let Ok(guard) = state.lock() else {
-                    continue;
-                };
-                (
-                    guard.is_overlay_mode,
-                    guard.initialized,
-                    guard.auto_passthrough,
-                    guard.force_click_through,
-                    guard.drag_active,
-                    guard.bar_rect.clone(),
-                    guard.dock_rect.clone(),
-                    guard.ui_rects.clone(),
-                    guard.quads.clone(),
-                    guard.gizmo_quad.clone(),
-                    guard.last_ignore,
-                )
-            };
-
-            safe_check_ticks = safe_check_ticks.wrapping_add(1);
-            if safe_check_ticks % 20 == 0 {
-                if is_overlay {
-                    if let Ok(Some(mon)) = window.current_monitor().or_else(|_| window.primary_monitor()) {
-                        let sig = (
-                            (mon.position().x, mon.position().y),
-                            (mon.size().width, mon.size().height),
-                        );
-                        if last_monitor_sig != Some(sig) || refit_overlay_if_mismatched(&window) {
-                            last_monitor_sig = Some(sig);
-                            if refit_overlay_if_mismatched(&window) {
-                                emit_safe_area_insets(&window, true);
-                            }
-                        }
-                    }
-                } else {
-                    last_monitor_sig = None;
-                }
-
-                let current_insets = read_window_safe_area_insets(&window, is_overlay);
-                if last_safe_insets != Some(current_insets) {
-                    last_safe_insets = Some(current_insets);
-                    let _ = window.emit("safe-area-insets-changed", current_insets);
-                }
-            }
-
-            if !auto_enabled || !initialized {
-                continue;
-            }
-
-            let mouse_down = unsafe {
-                CGEventSourceButtonState(K_COMBINED_SESSION_STATE, 0)
-                    || CGEventSourceButtonState(K_COMBINED_SESSION_STATE, 1)
-                    || CGEventSourceButtonState(K_COMBINED_SESSION_STATE, 2)
-            };
-            if mouse_down && (last_ignore == Some(false) || drag_active) {
-                if last_ignore != Some(false) {
-                    apply_ignore_cursor(&window, false);
-                    if let Ok(mut guard) = state.lock() {
-                        guard.last_ignore = Some(false);
-                    }
-                }
-                continue;
-            }
-
-            let pt = unsafe {
-                let ev = CGEventCreate(std::ptr::null());
-                if ev.is_null() {
-                    continue;
-                }
-                let loc = CGEventGetLocation(ev);
-                CFRelease(ev);
-                loc
-            };
-
-            let Ok(win_pos) = window.inner_position() else {
-                continue;
-            };
-            let scale = window.scale_factor().unwrap_or(1.0);
-            let win_logical_x = win_pos.x as f64 / scale;
-            let win_logical_y = win_pos.y as f64 / scale;
-            let local_x = pt.x - win_logical_x;
-            let local_y = pt.y - win_logical_y;
-
-            if (local_x - last_emitted_cursor.0).abs() >= 2.0
-                || (local_y - last_emitted_cursor.1).abs() >= 2.0
-            {
-                last_emitted_cursor = (local_x, local_y);
-                let _ = window.emit("overlay-cursor-pos", (local_x, local_y));
-            }
-
-            let hit_bar = point_in_rect_padded(local_x, local_y, &bar_rect, 14.0);
-            let hit_dock = point_in_rect_padded(local_x, local_y, &dock_rect, 14.0);
-            let hit_extra_ui = ui_rects
-                .iter()
-                .any(|r| point_in_rect_padded(local_x, local_y, r, 10.0));
-            let hit_ui = hit_bar || hit_dock || hit_extra_ui;
-            let should_ignore = if force_ct {
-                !hit_ui
-            } else {
-                let hit_board = quads
-                    .iter()
-                    .any(|q| point_in_quad_padded(local_x, local_y, q, 26.0));
-                let hit_gizmo = gizmo_quad
-                    .as_deref()
-                    .map(|q| point_on_quad_border(local_x, local_y, q, 24.0, 16.0))
-                    .unwrap_or(false);
-                !(hit_ui || hit_board || hit_gizmo)
-            };
-
-            if last_ignore != Some(should_ignore) {
-                apply_ignore_cursor(&window, should_ignore);
-                if let Ok(mut guard) = state.lock() {
-                    guard.last_ignore = Some(should_ignore);
-                }
-            }
         }
     });
 }

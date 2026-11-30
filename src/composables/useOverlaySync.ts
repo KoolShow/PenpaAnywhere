@@ -3,9 +3,12 @@ import { rectToQuad, type Point2D } from '../core/homography';
 import { isElementPassThrough, type CropDraft, type GridElement, type SelectableTarget, type WorldElement } from '../core/canvasItems';
 import { worldQuadToViewport, type WorkspaceMode, type WorldViewportTransform } from '../core/world';
 import type { RuntimePlatform, SystemGestureExclusionRect } from '../core/platform';
+import { invokeTauri } from '../core/sharedHost';
 
 export interface UseOverlaySyncOptions {
   platform: RuntimePlatform;
+  /** Optional Tauri window label when syncing a secondary overlay viewport (`overlay-*`). */
+  targetLabel?: string;
   backdropMode: Ref<WorkspaceMode>;
   isAnyModalOpen: Ref<boolean>;
   gridElements: Ref<GridElement[]>;
@@ -143,8 +146,7 @@ export function useOverlaySync(options: UseOverlaySyncOptions) {
 
     if (platform === 'tauri') {
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('update_hit_regions', {
+        await invokeTauri('update_hit_regions', {
           enabled: options.backdropMode.value === 'overlay' && !modalBlocking,
           forceClickThrough: false,
           barRect: options.barRect.value,
@@ -152,6 +154,7 @@ export function useOverlaySync(options: UseOverlaySyncOptions) {
           uiRects: extraUiRects,
           quads: interactiveQuads,
           gizmoQuad,
+          targetLabel: options.targetLabel ?? null,
         });
       } catch {
         // Non-fatal in web/dev fallback
