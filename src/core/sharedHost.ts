@@ -57,6 +57,7 @@ export interface SharedMultiMonitorHost {
   importImageFiles(files: File[], monitorId?: string): void;
   addScreenStream(stream: MediaStream, monitorId?: string): Promise<void>;
   getScreenStream(streamId: string): MediaStream | null;
+  recordInteractionAnchor(x: number, y: number, monitorId?: string | null): void;
   dispatchKeyToActiveBridge(
     type: 'keydown' | 'keyup',
     init: {
