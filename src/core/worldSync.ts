@@ -11,6 +11,8 @@ import type { GridBoundsNormalized } from './penpaBridge';
 import type { BlendRenderMode } from './webglOverlay';
 import type {
   ButtonDisplayMode,
+  ControlSurfaceMode,
+  ElementToolbarItemId,
   PersistedBarState,
   PersistedDockState,
   PersistedHotkeyWindowState,
@@ -20,6 +22,7 @@ import type { AppLocale } from './i18n';
 import type { MonitorDescriptor } from './world';
 import type { UnavailableReasonKey } from './unavailable';
 import type { HotkeyBinding } from './hotkey';
+import type { HostNotification } from './notifications';
 
 export type SerializedGridElement = Omit<GridElement, 'corners'> & {
   corners: [Point2D, Point2D, Point2D, Point2D];
@@ -38,10 +41,7 @@ export type SerializedWorldElement =
   | SerializedImageElement
   | SerializedScreenElement;
 
-export interface HostToastState {
-  message: string;
-  key: number;
-}
+export type HostToastState = HostNotification;
 
 /**
  * In-memory snapshot of world state shared by reference across same-renderer linked windows
@@ -75,6 +75,9 @@ export interface WorldStateSnapshot {
   customCss: string;
   showUnavailableOptions: boolean;
   buttonDisplayMode: ButtonDisplayMode;
+  elementToolbarOrder: ElementToolbarItemId[];
+  elementToolbarCollapsedItems: ElementToolbarItemId[];
+  controlSurfaceMode: ControlSurfaceMode;
   locale: AppLocale;
   themeMode: ThemeMode;
   dynamicColor: boolean;
@@ -178,6 +181,9 @@ export type WorldCommand =
   | { type: 'set-custom-css'; css: string }
   | { type: 'set-show-unavailable-options'; enabled: boolean }
   | { type: 'set-button-display-mode'; mode: ButtonDisplayMode }
+  | { type: 'set-element-toolbar-order'; order: ElementToolbarItemId[] }
+  | { type: 'set-element-toolbar-collapsed-items'; items: ElementToolbarItemId[] }
+  | { type: 'set-control-surface-mode'; mode: ControlSurfaceMode }
   | { type: 'set-locale'; locale: AppLocale }
   | { type: 'set-theme-mode'; mode: ThemeMode }
   | { type: 'set-dynamic-color'; enabled: boolean }

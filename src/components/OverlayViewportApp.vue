@@ -8,6 +8,7 @@ import SettingsDialog from './SettingsDialog.vue';
 import GlobalScaleWindow from './GlobalScaleWindow.vue';
 import HotkeyWindow from './HotkeyWindow.vue';
 import UnavailableDialog from './UnavailableDialog.vue';
+import NotificationHost from './NotificationHost.vue';
 import { loadCanvasImageBlob } from '../core/canvasMediaDb';
 import type { PenpaIframeBridge } from '../core/penpaBridge';
 import { rectToQuad, type Point2D } from '../core/homography';
@@ -562,6 +563,17 @@ function onWindowKeyUp(ev: KeyboardEvent) {
   onWindowKey('keyup', ev);
 }
 
+const secondaryNotification = computed(() => {
+  const n = snapshot.value?.hostToast;
+  if (!n) return null;
+  if (n.monitorId) return n.monitorId === monitorId ? n : null;
+  return showControlBarHere.value || isModalHere.value ? n : null;
+});
+
+function onLocalPointerForAnchor(ev: PointerEvent) {
+  openerHost?.recordInteractionAnchor(ev.clientX, ev.clientY, monitorId);
+}
+
 function onWindowFocus() {
   openerHost?.notifyChildFocus(myWindowLabel);
 }
@@ -626,6 +638,8 @@ onMounted(() => {
       }),
     );
   }
+  window.addEventListener('pointerdown', onLocalPointerForAnchor, true);
+  window.addEventListener('pointerup', onLocalPointerForAnchor, true);
   window.addEventListener('focus', onWindowFocus);
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('keydown', onWindowKeyDown);
@@ -644,6 +658,8 @@ onBeforeUnmount(() => {
     URL.revokeObjectURL(url);
   }
   localImageUrls.value.clear();
+  window.removeEventListener('pointerdown', onLocalPointerForAnchor, true);
+  window.removeEventListener('pointerup', onLocalPointerForAnchor, true);
   window.removeEventListener('focus', onWindowFocus);
   window.removeEventListener('blur', onWindowBlur);
   window.removeEventListener('keydown', onWindowKeyDown);
@@ -725,6 +741,8 @@ onBeforeUnmount(() => {
         :show-layer-order-actions="fullCanvasEnabled"
         :allow-delete="fullCanvasEnabled"
         :button-display-mode="snapshot.buttonDisplayMode"
+        :element-toolbar-order="snapshot.elementToolbarOrder"
+        :element-toolbar-collapsed-items="snapshot.elementToolbarCollapsedItems"
         :grid-bounds="singleSelectedTarget?.kind === 'grid' ? snapshot.gridBoundsById[singleSelectedTarget.id] : undefined"
         :crop-draft="activeCropDraft"
         :show-selection-toolbar="projection.showSelectionToolbarOnMonitor.value"
@@ -755,7 +773,7 @@ onBeforeUnmount(() => {
       />
 
       <ControlBar
-        v-if="showControlBarHere"
+        v-if="showControlBarHere && (snapshot.workspaceMode === 'canvas' || snapshot.controlSurfaceMode !== 'tray-only')"
         platform="tauri"
         :can-switch-overlay="true"
         :can-screen-capture="canScreenCapture"
@@ -826,6 +844,9 @@ onBeforeUnmount(() => {
       :custom-css-enabled="snapshot.customCssEnabled"
       :custom-css="snapshot.customCss"
       :button-display-mode="snapshot.buttonDisplayMode"
+      :element-toolbar-order="snapshot.elementToolbarOrder"
+      :element-toolbar-collapsed-items="snapshot.elementToolbarCollapsedItems"
+      :control-surface-mode="snapshot.controlSurfaceMode"
       :global-scale="snapshot.globalScale"
       :penpa-scale="snapshot.penpaScale"
       :penpa-blur-opacity="snapshot.penpaBlurOpacity"
@@ -838,6 +859,9 @@ onBeforeUnmount(() => {
       @update:custom-css-enabled="(enabled) => dispatch({ type: 'set-custom-css-enabled', enabled })"
       @update:custom-css="(css) => dispatch({ type: 'set-custom-css', css })"
       @update:button-display-mode="(mode) => dispatch({ type: 'set-button-display-mode', mode })"
+      @update:element-toolbar-order="(order) => dispatch({ type: 'set-element-toolbar-order', order })"
+      @update:element-toolbar-collapsed-items="(items) => dispatch({ type: 'set-element-toolbar-collapsed-items', items })"
+      @update:control-surface-mode="(mode) => dispatch({ type: 'set-control-surface-mode', mode })"
       @update:penpa-scale="(scale) => dispatch({ type: 'set-penpa-scale', scale })"
       @update:penpa-blur-opacity="(opacity) => dispatch({ type: 'set-penpa-blur-opacity', opacity })"
       @update:overlay-full-canvas="(enabled) => dispatch({ type: 'set-overlay-full-canvas', enabled })"
@@ -853,17 +877,11 @@ onBeforeUnmount(() => {
       @close="dispatch({ type: 'close-unavailable' })"
     />
 
-    <Transition name="ac-toast">
-      <div
-        v-if="snapshot.hostToast && (showControlBarHere || isModalHere)"
-        :key="snapshot.hostToast.key"
-        class="ac-host-toast"
-        role="status"
-        aria-live="polite"
-      >
-        {{ snapshot.hostToast.message }}
-      </div>
-    </Transition>
+    <NotificationHost
+      :notification="secondaryNotification"
+      platform="tauri"
+      :fallback-bar-rect="barRect"
+    />
   </main>
 </template>
 
@@ -878,22 +896,6 @@ onBeforeUnmount(() => {
 .ac-workspace-layer {
   position: fixed;
   inset: 0;
-  pointer-events: none;
-}
-
-.ac-host-toast {
-  position: fixed;
-  left: 50%;
-  bottom: calc(28px + var(--ac-safe-bottom, 0px));
-  transform: translateX(-50%);
-  z-index: 500;
-  padding: calc(8px * var(--ac-ui-scale, 1)) calc(16px * var(--ac-ui-scale, 1));
-  border-radius: 999px;
-  background: var(--md-sys-color-inverse-surface);
-  color: var(--md-sys-color-inverse-on-surface);
-  font-size: calc(13px * var(--ac-ui-scale, 1));
-  font-weight: 500;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
   pointer-events: none;
 }
 </style>

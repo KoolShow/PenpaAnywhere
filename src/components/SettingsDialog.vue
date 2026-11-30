@@ -5,6 +5,7 @@ import { trapModalTabKey, useModalFocus } from '../core/modalFocus';
 import HueRingPicker from './HueRingPicker.vue';
 import MdIcon from './MdIcon.vue';
 import MdSlider from './MdSlider.vue';
+import ElementToolbar, { type ElementToolbarState } from './ElementToolbar.vue';
 import type { UnavailableReasonKey } from '../core/unavailable';
 import {
   openExternalLink,
@@ -21,7 +22,13 @@ import {
   setThemeMode,
   themeMode,
 } from '../core/theme';
-import type { ButtonDisplayMode, ThemeMode } from '../core/storage';
+import {
+  DEFAULT_ELEMENT_TOOLBAR_ORDER,
+  type ButtonDisplayMode,
+  type ControlSurfaceMode,
+  type ElementToolbarItemId,
+  type ThemeMode,
+} from '../core/storage';
 import {
   currentLocale,
   formatMessage,
@@ -41,6 +48,9 @@ const props = defineProps<{
   customCssEnabled: boolean;
   customCss: string;
   buttonDisplayMode: ButtonDisplayMode;
+  elementToolbarOrder: ElementToolbarItemId[];
+  elementToolbarCollapsedItems: ElementToolbarItemId[];
+  controlSurfaceMode: ControlSurfaceMode;
   globalScale: number;
   penpaScale: number;
   penpaBlurOpacity: number;
@@ -56,6 +66,9 @@ const emit = defineEmits<{
   (e: 'update:customCssEnabled', v: boolean): void;
   (e: 'update:customCss', v: string): void;
   (e: 'update:buttonDisplayMode', v: ButtonDisplayMode): void;
+  (e: 'update:elementToolbarOrder', v: ElementToolbarItemId[]): void;
+  (e: 'update:elementToolbarCollapsedItems', v: ElementToolbarItemId[]): void;
+  (e: 'update:controlSurfaceMode', v: ControlSurfaceMode): void;
   (e: 'update:penpaScale', v: number): void;
   (e: 'update:penpaBlurOpacity', v: number): void;
   (e: 'update:overlayFullCanvas', v: boolean): void;
@@ -87,6 +100,41 @@ const buttonDisplayOptions = computed<Array<{ value: ButtonDisplayMode; label: s
   { value: 'icon-text', label: messages.value.settings.buttonDisplayIconText },
   { value: 'text-only', label: messages.value.settings.buttonDisplayTextOnly },
 ]);
+
+const activeSubPage = ref<'main' | 'bar-customize'>('main');
+
+const canUseTrayMode = computed(
+  () => props.platform === 'tauri' || props.platform === 'android-overlay',
+);
+
+const controlSurfaceOptions = computed<Array<{ value: ControlSurfaceMode; label: string }>>(() => [
+  { value: 'bar-only', label: messages.value.settings.controlSurfaceBarOnly },
+  { value: 'both', label: messages.value.settings.controlSurfaceBoth },
+  { value: 'tray-only', label: messages.value.settings.controlSurfaceTrayOnly },
+]);
+
+const previewToolbarState: ElementToolbarState = {
+  mode: 'preview',
+  quadMode: 'rect',
+  isMultiSelect: true,
+  showLayerOrder: true,
+  canBringFront: true,
+  canSendBack: true,
+  visible: true,
+  locked: false,
+  passThrough: false,
+  hasGrid: true,
+  dockVisible: false,
+  canAttach: true,
+  attached: false,
+  canLock: true,
+  canDelete: true,
+};
+
+function resetBarCustomization() {
+  emit('update:elementToolbarOrder', [...DEFAULT_ELEMENT_TOOLBAR_ORDER]);
+  emit('update:elementToolbarCollapsedItems', []);
+}
 
 function handleDynamicColorToggle() {
   if (!dynamicColorSupported.value) {
@@ -226,6 +274,7 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) {
+      activeSubPage.value = 'main';
       finishCssResize();
       setAndroidKeyboardFocusable(false);
     } else {
@@ -234,6 +283,13 @@ watch(
   },
 );
 
+watch(activeSubPage, () => {
+  if (!props.open) return;
+  void nextTick(() => {
+    dialogCardEl.value?.focus({ preventScroll: true });
+  });
+});
+
 function selectLanguage(loc: AppLocale) {
   setLocale(loc);
 }
@@ -241,6 +297,14 @@ function selectLanguage(loc: AppLocale) {
 function closeDialog() {
   finishCssResize();
   emit('update:open', false);
+}
+
+function handleEscapeKey() {
+  if (activeSubPage.value !== 'main') {
+    activeSubPage.value = 'main';
+    return;
+  }
+  closeDialog();
 }
 
 function onCssInput(e: Event) {
@@ -278,23 +342,60 @@ onBeforeUnmount(() => {
         aria-modal="true"
         tabindex="-1"
         :aria-label="messages.settings.ariaLabel"
-        @keydown.esc.stop.prevent="closeDialog"
+        @keydown.esc.stop.prevent="handleEscapeKey"
         @keydown="trapModalTabKey($event, dialogCardEl)"
       >
         <header class="ac-settings-header">
-          <div class="ac-settings-title">{{ messages.settings.title }}</div>
-          <button
-            type="button"
-            class="ac-icon-btn ac-dialog-close-btn"
-            :title="messages.settings.close"
-            :aria-label="messages.settings.close"
-            @click="closeDialog"
-          >
-            <MdIcon name="close" :size="18" />
-          </button>
+          <div class="ac-settings-header-left">
+            <button
+              v-if="activeSubPage !== 'main'"
+              type="button"
+              class="ac-icon-btn xs"
+              :title="messages.settings.barCustomizeBack"
+              :aria-label="messages.settings.barCustomizeBack"
+              @click="activeSubPage = 'main'"
+            >
+              <MdIcon name="chevron_left" :size="18" />
+            </button>
+            <div class="ac-settings-title">
+              {{ activeSubPage === 'bar-customize' ? messages.settings.barCustomizeTitle : messages.settings.title }}
+            </div>
+          </div>
+          <div class="ac-settings-header-right">
+            <button
+              v-if="activeSubPage === 'bar-customize'"
+              type="button"
+              class="ac-btn action sm"
+              @click="resetBarCustomization"
+            >
+              {{ messages.settings.barCustomizeReset }}
+            </button>
+            <button
+              type="button"
+              class="ac-icon-btn ac-dialog-close-btn"
+              :title="messages.settings.close"
+              :aria-label="messages.settings.close"
+              @click="closeDialog"
+            >
+              <MdIcon name="close" :size="18" />
+            </button>
+          </div>
         </header>
 
-        <div class="ac-settings-body">
+        <!-- Sub-page: Live Element Toolbar Customizer (reuses real ElementToolbar component) -->
+        <div v-if="activeSubPage === 'bar-customize'" class="ac-settings-body ac-bar-custom-body">
+          <ElementToolbar
+            :state="previewToolbarState"
+            :button-display-mode="buttonDisplayMode"
+            :item-order="elementToolbarOrder"
+            :collapsed-items="elementToolbarCollapsedItems"
+            :edit-mode="true"
+            @update:item-order="emit('update:elementToolbarOrder', $event)"
+            @update:collapsed-items="emit('update:elementToolbarCollapsedItems', $event)"
+          />
+        </div>
+
+        <div v-else class="ac-settings-body">
           <!-- Section 0: Interface Language (CN / EN / JP) - Auto one-way syncs to Penpa+ -->
           <div class="ac-setting-section">
             <div class="ac-setting-row">
@@ -390,6 +491,35 @@ onBeforeUnmount(() => {
                   {{ opt.label }}
                 </button>
               </div>
+            </div>
+
+            <div v-if="canUseTrayMode" class="ac-setting-row ac-row-gap-top">
+              <div class="ac-setting-label">{{ messages.settings.controlSurfaceLabel }}</div>
+              <div class="ac-lang-segmented" role="group" :aria-label="messages.settings.controlSurfaceLabel">
+                <button
+                  v-for="opt in controlSurfaceOptions"
+                  :key="opt.value"
+                  type="button"
+                  class="ac-lang-seg-btn"
+                  :class="{ active: controlSurfaceMode === opt.value }"
+                  :aria-pressed="controlSurfaceMode === opt.value"
+                  @click="emit('update:controlSurfaceMode', opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="ac-setting-row ac-row-gap-top">
+              <div class="ac-setting-label">{{ messages.settings.barOverflowLabel }}</div>
+              <button
+                type="button"
+                class="ac-btn action tonal has-icon"
+                @click="activeSubPage = 'bar-customize'"
+              >
+                <MdIcon name="edit" :size="15" />
+                <span>{{ messages.settings.barCustomizeBtn }}</span>
+              </button>
             </div>
 
             <div class="ac-setting-row ac-row-gap-top">
@@ -770,9 +900,15 @@ onBeforeUnmount(() => {
   min-height: 0;
   padding-top: 0;
   padding-bottom: 0;
+  padding-inline: 8px;
+  margin-inline: -8px;
   transition:
     padding-top 0.24s cubic-bezier(0.2, 0, 0, 1),
     padding-bottom 0.24s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-collapse.open > .ac-collapse-inner {
+  overflow: visible;
 }
 
 .ac-collapse.open > .ac-collapse-pad-top {
@@ -847,51 +983,72 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: stretch;
   height: 30px;
-  border-radius: 999px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background: var(--md-sys-color-surface-container-high);
+  border-radius: 9999px;
+  border: 1px solid var(--md-sys-color-outline);
+  background: transparent;
   overflow: hidden;
   flex-shrink: 0;
 }
 
 .ac-lang-seg-btn {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 100%;
   padding: 0 12px;
   border: none;
-  border-right: 1px solid var(--md-sys-color-outline-variant);
+  border-right: 1px solid var(--md-sys-color-outline);
   background: transparent;
-  color: var(--md-sys-color-on-surface-variant);
+  color: var(--md-sys-color-on-surface);
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.16s cubic-bezier(0.2, 0, 0, 1), color 0.16s cubic-bezier(0.2, 0, 0, 1);
+  transition: background-color 0.16s cubic-bezier(0.2, 0, 0, 1), color 0.16s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-lang-seg-btn::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.ac-lang-seg-btn:first-child {
+  border-radius: 9999px 0 0 9999px;
 }
 
 .ac-lang-seg-btn:last-child {
   border-right: none;
+  border-radius: 0 9999px 9999px 0;
 }
 
-@media (hover: hover) {
-  .ac-lang-seg-btn:hover {
-    background: var(--md-sys-color-surface-container-highest);
-    color: var(--md-sys-color-on-surface);
+.ac-lang-seg-btn:only-child {
+  border-radius: 9999px;
+}
+
+@media (any-hover: hover) {
+  .ac-lang-seg-btn:hover::before {
+    opacity: 0.08;
   }
+}
+
+.ac-lang-seg-btn:focus-visible::before,
+.ac-lang-seg-btn:active::before {
+  opacity: 0.12;
 }
 
 .ac-lang-seg-btn.active {
   background: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
   font-weight: 600;
-}
-
-.ac-lang-seg-btn:focus-visible {
-  outline: 2px solid var(--md-sys-color-primary);
-  outline-offset: -2px;
 }
 
 /* Authentic Material Design 3 Switch */
@@ -931,18 +1088,19 @@ onBeforeUnmount(() => {
     box-shadow 0.15s ease;
 }
 
-@media (hover: hover) {
-  .ac-md3-switch:hover .ac-md3-switch-thumb {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-sys-color-on-surface) 10%, transparent);
-  }
-  .ac-md3-switch.checked:hover .ac-md3-switch-thumb {
-    box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent);
+@media (any-hover: hover) {
+  .ac-md3-switch:not(.unavailable):hover .ac-md3-switch-thumb {
+    background: var(--md-sys-color-on-surface-variant);
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--md-sys-color-on-surface) 15%, transparent);
   }
 }
 
-.ac-md3-switch:active .ac-md3-switch-thumb {
+.ac-md3-switch:not(.unavailable):active .ac-md3-switch-thumb {
   width: 20px;
   height: 20px;
+  transform: translateX(-3px);
+  background: var(--md-sys-color-on-surface-variant);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-on-surface) 16%, transparent);
 }
 
 .ac-md3-switch.checked {
@@ -955,6 +1113,21 @@ onBeforeUnmount(() => {
   height: 20px;
   transform: translateX(17px);
   background: var(--md-sys-color-on-primary);
+}
+
+@media (any-hover: hover) {
+  .ac-md3-switch.checked:not(.unavailable):hover .ac-md3-switch-thumb {
+    background: var(--md-sys-color-primary-container);
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent);
+  }
+}
+
+.ac-md3-switch.checked:not(.unavailable):active .ac-md3-switch-thumb {
+  width: 22px;
+  height: 22px;
+  transform: translateX(16px);
+  background: var(--md-sys-color-primary-container);
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--md-sys-color-primary) 28%, transparent);
 }
 
 .ac-md3-switch-check {
@@ -1081,7 +1254,7 @@ onBeforeUnmount(() => {
   transition: opacity 0.15s ease, background 0.15s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover) {
   .ac-css-resize-handle:hover {
     opacity: 1;
     background: linear-gradient(
@@ -1133,5 +1306,20 @@ onBeforeUnmount(() => {
 .ac-css-editor::-webkit-scrollbar-thumb:hover,
 .ac-settings-body::-webkit-scrollbar-thumb:hover {
   background: var(--md-sys-color-outline);
+}
+
+.ac-settings-header-left,
+.ac-settings-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ac-bar-custom-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 16px;
+  padding-bottom: 16px;
 }
 </style>

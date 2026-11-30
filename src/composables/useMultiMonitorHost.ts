@@ -5,6 +5,7 @@ import type { ElementGroup, GridElement, SelectableTarget, WorldElement } from '
 import type { RuntimePlatform } from '../core/platform';
 import type { SafeAreaInsets } from '../core/safeArea';
 import { getCurrentMd3Tokens } from '../core/theme';
+import { recordInteractionAnchor } from '../core/notifications';
 import {
   loadPersistedState,
   patchPersistedState,
@@ -422,6 +423,9 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
     getScreenStream(streamId) {
       return options.getScreenStream(streamId);
     },
+    recordInteractionAnchor(x, y, monitorId) {
+      recordInteractionAnchor(x, y, monitorId);
+    },
     dispatchKeyToActiveBridge(type, init) {
       options.onDispatchKeyToActiveBridge?.(type, init);
     },
@@ -439,6 +443,15 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
 
   const openedViewportWindows = new Map<string, Window>();
   const openedDockWindows = new Map<string, Window>();
+  const pendingDockHideTimers = new Map<string, number>();
+
+  function cancelPendingDockHide(gridId: string) {
+    const timer = pendingDockHideTimers.get(gridId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      pendingDockHideTimers.delete(gridId);
+    }
+  }
 
   function reconcileLinkedSecondaryViewports() {
     if (options.platform !== 'tauri') return;
@@ -492,6 +505,7 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
 
     for (const [gridId, win] of Array.from(openedDockWindows.entries())) {
       if (!desiredIds.has(gridId) || win.closed) {
+        cancelPendingDockHide(gridId);
         try {
           if (!win.closed) win.close();
         } catch {
@@ -507,7 +521,19 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
       const existing = openedDockWindows.get(grid.id);
       const visible = options.isDockEffectivelyVisible(grid);
       if (existing && !existing.closed) {
-        void setNativeSurfaceVisible(`dock-${grid.id}`, visible);
+        if (visible) {
+          cancelPendingDockHide(grid.id);
+          void setNativeSurfaceVisible(`dock-${grid.id}`, true);
+        } else if (!pendingDockHideTimers.has(grid.id)) {
+          const timer = window.setTimeout(() => {
+            pendingDockHideTimers.delete(grid.id);
+            const cur = options.gridElements.value.find((g) => g.id === grid.id);
+            if (!cur || !options.isDockEffectivelyVisible(cur)) {
+              void setNativeSurfaceVisible(`dock-${grid.id}`, false);
+            }
+          }, 230);
+          pendingDockHideTimers.set(grid.id, timer);
+        }
         void setNativeSurfaceTitle(`dock-${grid.id}`, grid.label);
         return;
       }
@@ -548,7 +574,6 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
 
   let activeMoveUnits: ActiveCrossMonitorUnit[] = [];
   let activeMoveOriginDesktop: Point2D | null = null;
-  let lastKnownGlobalCursor: Point2D | null = null;
 
   function startCrossMonitorMove(movingElements: WorldElement[]) {
     if (movingElements.length === 0) return;
@@ -595,13 +620,9 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
           groupScaleByElementId.get(el.id) ?? owner?.scale ?? mainMonitor.value?.scale ?? 1,
       };
     });
-    if (lastKnownGlobalCursor) {
-      activeMoveOriginDesktop = { ...lastKnownGlobalCursor };
-    }
   }
 
   function updateCrossMonitorMove(cursorDesktop: Point2D) {
-    lastKnownGlobalCursor = { ...cursorDesktop };
     if (activeMoveUnits.length === 0) return;
     if (!activeMoveOriginDesktop) {
       activeMoveOriginDesktop = { ...cursorDesktop };
@@ -637,7 +658,6 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
   }
 
   function endCrossMonitorMove() {
-    lastKnownGlobalCursor = null;
     if (activeMoveUnits.length === 0) return;
     activeMoveUnits = [];
     activeMoveOriginDesktop = null;
@@ -772,6 +792,10 @@ export function useMultiMonitorHost(options: UseMultiMonitorHostOptions) {
       }
     }
     openedViewportWindows.clear();
+    for (const timer of pendingDockHideTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    pendingDockHideTimers.clear();
     for (const [gridId, win] of openedDockWindows.entries()) {
       try {
         if (!win.closed) win.close();

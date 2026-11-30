@@ -10,6 +10,14 @@ import SettingsDialog from './components/SettingsDialog.vue';
 import HotkeyWindow from './components/HotkeyWindow.vue';
 import GlobalScaleWindow from './components/GlobalScaleWindow.vue';
 import UnavailableDialog from './components/UnavailableDialog.vue';
+import NotificationHost from './components/NotificationHost.vue';
+import TrayMenuPanel from './components/TrayMenuPanel.vue';
+import LayersWindow from './components/LayersWindow.vue';
+import {
+  dismissNotification,
+  installInteractionAnchorTracker,
+  useHostNotification,
+} from './core/notifications';
 import { DEFAULT_PENPA_MD3_CSS } from './core/defaultPenpaCss';
 import {
   customHue,
@@ -52,6 +60,7 @@ import {
   setOsAlwaysOnTop,
   setOsClickThrough,
   setOsFullscreenOverlay,
+  setOsTrayVisible,
   supportsNativeTransparentOverlay,
   supportsOverlaySwitch,
   supportsScreenCapture,
@@ -60,12 +69,15 @@ import {
   toggleOsDevtools,
 } from './core/platform';
 import {
+  DEFAULT_ELEMENT_TOOLBAR_ORDER,
   STORAGE_ERROR_EVENT,
   consumePendingStorageError,
   flushPersistedStateNow,
   loadPersistedState,
   patchPersistedState,
   type ButtonDisplayMode,
+  type ControlSurfaceMode,
+  type ElementToolbarItemId,
   type PersistedGridElement,
   type PersistedHotkeyWindowState,
   type StorageErrorKind,
@@ -135,6 +147,36 @@ watch(
 
 const alwaysOnTop = ref(true);
 const layersVisible = ref(savedState.layersWindow?.open ?? false);
+const elementToolbarOrder = ref<ElementToolbarItemId[]>(
+  Array.isArray(savedState.elementToolbarOrder) && savedState.elementToolbarOrder.length > 0
+    ? [...savedState.elementToolbarOrder]
+    : [...DEFAULT_ELEMENT_TOOLBAR_ORDER],
+);
+const elementToolbarCollapsedItems = ref<ElementToolbarItemId[]>(
+  Array.isArray(savedState.elementToolbarCollapsedItems)
+    ? savedState.elementToolbarCollapsedItems.filter(
+        (id): id is ElementToolbarItemId =>
+          id !== 'more' && DEFAULT_ELEMENT_TOOLBAR_ORDER.includes(id),
+      )
+    : [],
+);
+const controlSurfaceMode = ref<ControlSurfaceMode>(
+  savedState.controlSurfaceMode ??
+    (platform === 'tauri' || platform === 'android-overlay' ? 'both' : 'bar-only'),
+);
+const trayMenuOpen = ref(false);
+const trayAnchorPos = ref<{ x: number; y: number } | null>(null);
+const layersWindowOpen = ref(false);
+const layersWindowRect = ref({ x: 0, y: 0, w: 0, h: 0 });
+const showControlBarBySetting = computed(
+  () => backdropMode.value === 'canvas' || controlSurfaceMode.value !== 'tray-only',
+);
+const canShowFloatingLayersWindow = computed(
+  () =>
+    backdropMode.value === 'overlay' &&
+    fullCanvasEnabled.value &&
+    !showControlBarBySetting.value,
+);
 const showUnavailableOptions = ref(savedState.showUnavailableOptions ?? false);
 const settingsOpen = ref(false);
 const hotkeyWindowOpen = ref(false);
@@ -165,25 +207,17 @@ const customCss = ref(
   typeof savedState.customCss === 'string' ? savedState.customCss : DEFAULT_PENPA_MD3_CSS,
 );
 
-const toastMessage = ref<string | null>(null);
-const toastKey = ref(0);
-let toastTimer = 0;
+const { activeNotification, showNotification } = useHostNotification();
 
 function showHostToast(msg: string) {
-  toastMessage.value = msg;
-  toastKey.value += 1;
-  if (toastTimer) window.clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => {
-    toastMessage.value = null;
-    toastTimer = 0;
-  }, 2600);
+  showNotification(msg);
 }
 
 function isBlockingUiAt(x: number, y: number): boolean {
   const topEl = document.elementFromPoint(x, y);
   if (!topEl) return false;
   return !!topEl.closest(
-    '.ac-control-bar, .ac-dock, .ac-hotkey-window, .ac-scale-window, .ac-settings-backdrop, .ac-prompt-backdrop, .ac-viewport-hud',
+    '.ac-control-bar, .ac-dock, .ac-hotkey-window, .ac-scale-window, .ac-layers-window, .ac-settings-backdrop, .ac-prompt-backdrop, .ac-viewport-hud',
   );
 }
 
@@ -367,6 +401,9 @@ function buildWorldStateSnapshot(): WorldStateSnapshot {
     customCss: customCss.value,
     showUnavailableOptions: showUnavailableOptions.value,
     buttonDisplayMode: buttonDisplayMode.value,
+    elementToolbarOrder: [...elementToolbarOrder.value],
+    elementToolbarCollapsedItems: [...elementToolbarCollapsedItems.value],
+    controlSurfaceMode: controlSurfaceMode.value,
     locale: currentLocale.value,
     themeMode: themeMode.value,
     dynamicColor: dynamicColorEnabled.value,
@@ -389,7 +426,7 @@ function buildWorldStateSnapshot(): WorldStateSnapshot {
       : null,
     attachedTargets: windowAttach.attachedTargets.value,
     hiddenAttachedTargetIds: Array.from(windowAttach.hiddenAttachedTargetIds.value),
-    hostToast: toastMessage.value ? { message: toastMessage.value, key: toastKey.value } : null,
+    hostToast: activeNotification.value ? { ...activeNotification.value } : null,
   };
 }
 
@@ -603,6 +640,15 @@ function handleWorldCommand(cmd: WorldCommand) {
     case 'set-button-display-mode':
       buttonDisplayMode.value = cmd.mode;
       break;
+    case 'set-element-toolbar-order':
+      elementToolbarOrder.value = [...cmd.order];
+      break;
+    case 'set-element-toolbar-collapsed-items':
+      elementToolbarCollapsedItems.value = [...cmd.items];
+      break;
+    case 'set-control-surface-mode':
+      controlSurfaceMode.value = cmd.mode;
+      break;
     case 'set-locale':
       setLocale(cmd.locale);
       break;
@@ -781,10 +827,16 @@ function resolveActiveBridge(): PenpaIframeBridge | null {
   return activeGrid ? resolveGridBridge(activeGrid.id) : null;
 }
 
+const isAnyModalOpenOnMain = computed(
+  () =>
+    trayMenuOpen.value ||
+    (modalDialogOpen.value && multiMonitor.isModalOnMainViewport.value),
+);
+
 const overlaySync = useOverlaySync({
   platform,
   backdropMode,
-  isAnyModalOpen: computed(() => modalDialogOpen.value && multiMonitor.isModalOnMainViewport.value),
+  isAnyModalOpen: isAnyModalOpenOnMain,
   gridElements: scene.gridElements,
   sortedVisibleElements: mainProjection.sortedVisibleElementsOnMonitor,
   singleSelectedTarget: computed(() =>
@@ -802,6 +854,7 @@ const overlaySync = useOverlaySync({
   hoverToolbarRect,
   hotkeyWindowRect,
   scaleWindowRect,
+  layersWindowRect,
   isDockEffectivelyVisible: (grid) =>
     !multiMonitor.nativeDocksActive.value && scene.isDockEffectivelyVisible(grid),
 });
@@ -811,6 +864,7 @@ syncOverlayHitRegionsFn = overlaySync.syncOverlayHitRegions;
 const isAnyModalOpen = computed(
   () =>
     settingsOpen.value ||
+    trayMenuOpen.value ||
     mediaImport.screenPickerOpen.value ||
     !!imagePreview.value ||
     !!unavailableReasonKey.value,
@@ -833,6 +887,24 @@ watch(
   },
   { immediate: true },
 );
+
+watch(
+  [controlSurfaceMode, backdropMode],
+  ([mode, wsMode]) => {
+    const trayActive = wsMode === 'overlay' && mode !== 'bar-only';
+    void setOsTrayVisible(trayActive);
+    if (!trayActive) {
+      trayMenuOpen.value = false;
+    }
+  },
+  { immediate: true },
+);
+
+watch(canShowFloatingLayersWindow, (allowed) => {
+  if (!allowed) {
+    layersWindowOpen.value = false;
+  }
+});
 
 function syncPenpaThemeAndCssForBridge(b: PenpaIframeBridge) {
   b.setMd3Tokens?.(getCurrentMd3Tokens());
@@ -873,6 +945,9 @@ watch(
     viewportNav.canvasViewport,
     layersVisible,
     buttonDisplayMode,
+    elementToolbarOrder,
+    elementToolbarCollapsedItems,
+    controlSurfaceMode,
     globalScale,
     penpaScale,
     penpaBlurOpacity,
@@ -907,6 +982,9 @@ watch(
       hotkeyWindow: hotkeyWindowState.value,
       simpleOverlayResetHotkey: simpleOverlayResetHotkey.value,
       buttonDisplayMode: buttonDisplayMode.value,
+      elementToolbarOrder: [...elementToolbarOrder.value],
+      elementToolbarCollapsedItems: [...elementToolbarCollapsedItems.value],
+      controlSurfaceMode: controlSurfaceMode.value,
       globalScale: globalScale.value,
       penpaScale: penpaScale.value,
       penpaBlurOpacity: penpaBlurOpacity.value,
@@ -950,6 +1028,9 @@ watch(
     imagePreview,
     unavailableReasonKey,
     layersVisible,
+    elementToolbarOrder,
+    elementToolbarCollapsedItems,
+    controlSurfaceMode,
     hotkeyWindowOpen,
     hotkeyWindowRect,
     scaleWindowOpen,
@@ -965,10 +1046,19 @@ watch(
     scene.elements,
     scene.groups,
     scene.gridOuterQuads,
+    activeNotification,
   ],
   () => {
     overlaySync.scheduleSyncOverlayHitRegions();
     multiMonitor.scheduleWorldStateBroadcast();
+  },
+  { deep: true },
+);
+
+watch(
+  [trayMenuOpen, layersWindowOpen, layersWindowRect],
+  () => {
+    overlaySync.scheduleSyncOverlayHitRegions();
   },
   { deep: true },
 );
@@ -1113,6 +1203,11 @@ function onWindowKey(type: 'keydown' | 'keyup', e: KeyboardEvent) {
       settingsOpen.value = false;
       return;
     }
+    if (trayMenuOpen.value) {
+      e.preventDefault();
+      trayMenuOpen.value = false;
+      return;
+    }
     if (scaleWindowOpen.value) {
       e.preventDefault();
       scaleWindowOpen.value = false;
@@ -1192,6 +1287,7 @@ function onKeyUp(e: KeyboardEvent) {
 }
 
 function handleWindowFocusLost() {
+  trayMenuOpen.value = false;
   handleUnifiedMoveEnd();
   viewportNav.spacePanning.value = false;
   viewportNav.endMiddlePan();
@@ -1221,6 +1317,17 @@ function onVisibilityChange() {
 
 let unlistenOverlayCursor: (() => void) | null = null;
 let unlistenWindowFocus: (() => void) | null = null;
+let unlistenTrayToggle: (() => void) | null = null;
+let uninstallAnchorTracker: (() => void) | null = null;
+
+const mainNotification = computed(() => {
+  const n = activeNotification.value;
+  if (!n) return null;
+  if (!multiMonitor.multiMonitorOverlayActive.value) return n;
+  const mainId = multiMonitor.mainMonitor.value?.id ?? null;
+  if (!n.monitorId || n.monitorId === mainId) return n;
+  return null;
+});
 let isDebugBuild = getInitialIsDebugBuild();
 window.__PENPAANYWHERE_IS_DEBUG__ = isDebugBuild;
 
@@ -1243,7 +1350,7 @@ function onGlobalPointerDownDeselect(e: PointerEvent) {
   }
   if (
     target.closest(
-      '.ac-gizmo-layer, .ac-canvas-item, .ac-crop-ghost, .ac-draw-hit-poly, .ac-layers-scroll, .ac-layers-add-row, .ac-hotkey-window, .ac-scale-window',
+      '.ac-gizmo-layer, .ac-canvas-item, .ac-crop-ghost, .ac-draw-hit-poly, .ac-layers-scroll, .ac-layers-add-row, .ac-layers-window, .ac-hotkey-window, .ac-scale-window, .ac-tray-backdrop, .ac-tray-menu',
     )
   ) {
     return;
@@ -1292,6 +1399,9 @@ onMounted(async () => {
   scene.applyInitialGridViewportLayoutIfNeeded();
   handleStorageErrorDetail(consumePendingStorageError());
   window.addEventListener('pointerdown', onGlobalPointerDownDeselect, true);
+  uninstallAnchorTracker = installInteractionAnchorTracker(
+    () => multiMonitor.mainMonitor.value?.id ?? null,
+  );
   window.addEventListener('focusin', onGlobalFocusIn, true);
   window.addEventListener('resize', onViewportResizeForHost);
   window.visualViewport?.addEventListener('resize', onViewportResizeForHost);
@@ -1365,6 +1475,14 @@ onMounted(async () => {
   window.__PENPAANYWHERE_ON_IFRAME_INTERACT__ = scene.notifyIframeInteract;
   window.__PENPAANYWHERE_CLONE_GRID__ = scene.cloneGridFromIframe;
   window.__PENPAANYWHERE_HANDLE_DROP__ = mediaImport.handleDropTransfer;
+  window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__ = () => {
+    if (backdropMode.value !== 'overlay' || controlSurfaceMode.value === 'bar-only') {
+      trayMenuOpen.value = false;
+      return;
+    }
+    trayAnchorPos.value = null;
+    trayMenuOpen.value = !trayMenuOpen.value;
+  };
 
   isDebugBuild = await getIsDebugBuild();
   window.__PENPAANYWHERE_IS_DEBUG__ = isDebugBuild;
@@ -1376,6 +1494,25 @@ onMounted(async () => {
         if (backdropMode.value === 'overlay' && Array.isArray(ev.payload)) {
           scene.evaluateLockedHoverAt(ev.payload[0], ev.payload[1]);
         }
+      });
+      unlistenTrayToggle = await listen<[number, number]>('tray-menu-toggle', (ev) => {
+        if (backdropMode.value !== 'overlay' || controlSurfaceMode.value === 'bar-only') {
+          trayMenuOpen.value = false;
+          return;
+        }
+        if (Array.isArray(ev.payload) && ev.payload.length === 2) {
+          const mon = multiMonitor.mainMonitor.value;
+          const scale = mon ? Math.max(0.5, mon.scale) : (window.devicePixelRatio || 1);
+          const ox = mon ? mon.desktopRect.x : 0;
+          const oy = mon ? mon.desktopRect.y : 0;
+          trayAnchorPos.value = {
+            x: (ev.payload[0] - ox) / scale,
+            y: (ev.payload[1] - oy) / scale,
+          };
+        } else {
+          trayAnchorPos.value = null;
+        }
+        trayMenuOpen.value = !trayMenuOpen.value;
       });
     } catch {
       // ignore
@@ -1412,6 +1549,9 @@ onBeforeUnmount(() => {
   unlistenOverlayCursor = null;
   unlistenWindowFocus?.();
   unlistenWindowFocus = null;
+  unlistenTrayToggle?.();
+  unlistenTrayToggle = null;
+  delete window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__;
   delete window.__PENPAANYWHERE_ON_ANDROID_IMAGE__;
   delete window.__PENPAANYWHERE_ON_CLICK_THROUGH__;
   delete window.__PENPAANYWHERE_FLUSH_STORAGE__;
@@ -1426,10 +1566,9 @@ onBeforeUnmount(() => {
   delete window.__PENPAANYWHERE_OPEN_EXTERNAL__;
   delete window.__PENPAANYWHERE_DOWNLOAD__;
   delete window.__PENPAANYWHERE_PREVIEW_IMAGE__;
-  if (toastTimer) {
-    window.clearTimeout(toastTimer);
-    toastTimer = 0;
-  }
+  dismissNotification();
+  uninstallAnchorTracker?.();
+  uninstallAnchorTracker = null;
   window.removeEventListener('pointerdown', onGlobalPointerDownDeselect, true);
   window.removeEventListener('focusin', onGlobalFocusIn, true);
   window.removeEventListener('resize', onViewportResizeForHost);
@@ -1481,7 +1620,7 @@ const fileInputRef = mediaImport.fileInputEl;
       @change="mediaImport.onFileSelected"
     />
 
-    <div class="ac-workspace-layer" :inert="isAnyModalOpen">
+    <div class="ac-workspace-layer" :inert="isAnyModalOpenOnMain">
       <!-- Canvas Window Backdrop (checkerboard + symmetric origin crosshair + zoom HUD; omitted in transparent Overlay mode) -->
       <CanvasStage
         v-if="backdropMode === 'canvas'"
@@ -1549,6 +1688,8 @@ const fileInputRef = mediaImport.fileInputEl;
         :show-layer-order-actions="fullCanvasEnabled"
         :allow-delete="fullCanvasEnabled"
         :button-display-mode="buttonDisplayMode"
+        :element-toolbar-order="elementToolbarOrder"
+        :element-toolbar-collapsed-items="elementToolbarCollapsedItems"
         :grid-bounds="scene.selectedElement.value?.kind === 'grid' ? scene.gridBoundsMap.value.get(scene.selectedElement.value.id) : undefined"
         :show-selection-toolbar="mainProjection.showSelectionToolbarOnMonitor.value"
         :can-attach-window="windowAttach.canAttachWindow.value"
@@ -1635,7 +1776,7 @@ const fileInputRef = mediaImport.fileInputEl;
 
       <!-- Global MD3 Control Bar -->
       <ControlBar
-        v-if="multiMonitor.showControlBarOnMainViewport.value"
+        v-if="showControlBarBySetting && multiMonitor.showControlBarOnMainViewport.value"
         v-model:layers-visible="layersVisible"
         v-model:always-on-top="alwaysOnTop"
         :backdrop-mode="backdropMode"
@@ -1674,7 +1815,58 @@ const fileInputRef = mediaImport.fileInputEl;
         @bar-state-change="(st) => { const mid = multiMonitor.mainMonitor.value?.id; if (mid && multiMonitor.multiMonitorOverlayActive.value) multiMonitor.saveBarPositionForMonitor(mid, st); }"
         @bar-interaction-lock="multiMonitor.setBarInteractionLocked"
       />
+      <!-- Independent Draggable Floating Layers Window (only when ControlBar is hidden in tray-only Overlay mode) -->
+      <LayersWindow
+        :visible="canShowFloatingLayersWindow && layersWindowOpen"
+        :can-screen-capture="canScreenCapture"
+        :full-canvas-enabled="fullCanvasEnabled"
+        :backdrop-mode="backdropMode"
+        :elements="scene.activeLayerTargets.value"
+        :selected-ids="scene.selectedTargetIds.value"
+        :button-display-mode="buttonDisplayMode"
+        :global-scale="globalScale"
+        :show-unavailable-options="showUnavailableOptions"
+        :attached-targets="windowAttach.attachedTargets.value"
+        @update:visible="(v) => (layersWindowOpen = v)"
+        @unavailable-click="handleUnavailableClick"
+        @add-grid="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; scene.addPenpaGrid(); pendingSpawnMonitorId = null; }"
+        @add-image="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; mediaImport.triggerImagePicker(); }"
+        @add-screen="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; void mediaImport.addScreenProjection(); }"
+        @select-element="scene.selectElement"
+        @toggle-visible="(id) => scene.toggleTargetsVisible([id], 'layers')"
+        @toggle-lock="scene.toggleElementLock"
+        @toggle-passthrough="scene.toggleElementPassThrough"
+        @toggle-dock="scene.toggleGridDock"
+        @detach-element="(id) => windowAttach.detachTargetIds([id])"
+        @reorder-element="scene.reorderElementLayerOrder"
+        @remove-element="(id) => { suppressDraftSavesForTargets([id]); windowAttach.detachTargetIds([id]); scene.removeElement(id); }"
+        @rename-element="scene.renameTarget"
+        @bounds-change="(r) => (layersWindowRect = r)"
+      />
     </div>
+
+    <!-- Custom MD3 System Tray / Android Notification Menu Panel (Overlay mode only) -->
+    <TrayMenuPanel
+      :open="trayMenuOpen && backdropMode === 'overlay' && controlSurfaceMode !== 'bar-only'"
+      :platform="platform"
+      :anchor-pos="trayAnchorPos"
+      :can-screen-capture="canScreenCapture"
+      :can-pin-window="platform === 'tauri'"
+      :always-on-top="alwaysOnTop"
+      :full-canvas-enabled="fullCanvasEnabled"
+      :layers-window-open="showControlBarBySetting ? layersVisible : layersWindowOpen"
+      :show-unavailable-options="showUnavailableOptions"
+      @close="trayMenuOpen = false"
+      @switch-to-canvas="handleBackdropModeUpdate('canvas')"
+      @update:always-on-top="(v) => (alwaysOnTop = v)"
+      @toggle-layers-window="showControlBarBySetting ? (layersVisible = !layersVisible) : (layersWindowOpen = !layersWindowOpen)"
+      @unavailable-click="handleUnavailableClick"
+      @add-grid="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; scene.addPenpaGrid(); pendingSpawnMonitorId = null; }"
+      @add-image="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; mediaImport.triggerImagePicker(); }"
+      @add-screen="() => { pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null; void mediaImport.addScreenProjection(); }"
+      @open-settings="multiMonitor.modalMonitorId.value = multiMonitor.mainMonitor.value?.id ?? null; openSettings()"
+      @close-overlay="handleCloseOverlay"
+    />
 
     <!-- Settings Modal -->
     <SettingsDialog
@@ -1683,6 +1875,9 @@ const fileInputRef = mediaImport.fileInputEl;
       v-model:custom-css-enabled="customCssEnabled"
       v-model:custom-css="customCss"
       v-model:button-display-mode="buttonDisplayMode"
+      v-model:element-toolbar-order="elementToolbarOrder"
+      v-model:element-toolbar-collapsed-items="elementToolbarCollapsedItems"
+      v-model:control-surface-mode="controlSurfaceMode"
       v-model:global-scale="globalScale"
       v-model:penpa-scale="penpaScale"
       v-model:penpa-blur-opacity="penpaBlurOpacity"
@@ -1735,10 +1930,12 @@ const fileInputRef = mediaImport.fileInputEl;
       </section>
     </div>
 
-    <!-- Lightweight non-blocking host Toast -->
-    <div v-if="toastMessage" class="ac-host-toast" role="status" aria-live="polite">
-      {{ toastMessage }}
-    </div>
+    <!-- Lightweight non-blocking host notification (anchored bubble on Desktop, Toast on Android) -->
+    <NotificationHost
+      :notification="mainNotification"
+      :platform="platform"
+      :fallback-bar-rect="barRect"
+    />
 
   </main>
 </template>
@@ -1797,35 +1994,6 @@ const fileInputRef = mediaImport.fileInputEl;
   max-height: min(480px, 100%);
   object-fit: contain;
   border-radius: 6px;
-}
-
-/* Material Design 3 Snackbar */
-.ac-host-toast {
-  position: fixed;
-  left: 50%;
-  bottom: calc(20px + var(--ac-safe-bottom, 0px));
-  transform: translateX(-50%) scale(var(--ac-ui-scale, 1));
-  transform-origin: bottom center;
-  z-index: 1300;
-  max-width: min(460px, calc((100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 32px) / var(--ac-ui-scale, 1)));
-  min-height: 40px;
-  padding: 10px 16px;
-  border-radius: 4px;
-  display: inline-flex;
-  align-items: center;
-  background: var(--md-sys-color-inverse-surface);
-  color: var(--md-sys-color-inverse-on-surface);
-  font-size: 13px;
-  font-weight: 400;
-  line-height: 1.4;
-  letter-spacing: 0.015em;
-  box-shadow:
-    0 4px 8px 3px color-mix(in srgb, var(--md-sys-color-shadow) 15%, transparent),
-    0 1px 3px color-mix(in srgb, var(--md-sys-color-shadow) 30%, transparent);
-  pointer-events: none;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .ac-prompt-card {

@@ -36,6 +36,36 @@ export interface PersistedLayersWindowState {
 
 export type ThemeMode = 'auto' | 'light' | 'dark';
 export type ButtonDisplayMode = 'icon-only' | 'icon-text' | 'text-only';
+export type ElementToolbarItemId =
+  | 'quadMode'
+  | 'group'
+  | 'resetSize'
+  | 'crop'
+  | 'bringFront'
+  | 'sendBack'
+  | 'passThrough'
+  | 'visible'
+  | 'dock'
+  | 'attach'
+  | 'lock'
+  | 'remove'
+  | 'more';
+export const DEFAULT_ELEMENT_TOOLBAR_ORDER: ReadonlyArray<ElementToolbarItemId> = [
+  'quadMode',
+  'group',
+  'resetSize',
+  'crop',
+  'bringFront',
+  'sendBack',
+  'passThrough',
+  'visible',
+  'dock',
+  'attach',
+  'lock',
+  'remove',
+  'more',
+];
+export type ControlSurfaceMode = 'bar-only' | 'tray-only' | 'both';
 
 export interface PersistedElementGroup {
   id: string;
@@ -103,6 +133,9 @@ export interface PersistedAppState {
   dynamicColor?: boolean;
   customHue?: number;
   buttonDisplayMode?: ButtonDisplayMode;
+  elementToolbarOrder?: ElementToolbarItemId[];
+  elementToolbarCollapsedItems?: ElementToolbarItemId[];
+  controlSurfaceMode?: ControlSurfaceMode;
   globalScale?: number;
   penpaScale?: number;
   penpaBlurOpacity?: number;

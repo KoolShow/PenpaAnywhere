@@ -24,6 +24,7 @@ export interface UseOverlaySyncOptions {
   hoverToolbarRect: Ref<{ x: number; y: number; w: number; h: number }>;
   hotkeyWindowRect: Ref<{ x: number; y: number; w: number; h: number }>;
   scaleWindowRect: Ref<{ x: number; y: number; w: number; h: number }>;
+  layersWindowRect?: Ref<{ x: number; y: number; w: number; h: number }>;
   isDockEffectivelyVisible: (grid: GridElement) => boolean;
 }
 
@@ -107,6 +108,13 @@ export function useOverlaySync(options: UseOverlaySyncOptions) {
     }
     if (options.scaleWindowRect.value.w > 0 && options.scaleWindowRect.value.h > 0) {
       extraUiRects.push(options.scaleWindowRect.value);
+    }
+    if (
+      options.layersWindowRect &&
+      options.layersWindowRect.value.w > 0 &&
+      options.layersWindowRect.value.h > 0
+    ) {
+      extraUiRects.push(options.layersWindowRect.value);
     }
     for (let i = 1; i < visibleDockRects.length; i++) {
       extraUiRects.push(visibleDockRects[i]);
@@ -243,6 +251,19 @@ export function useOverlaySync(options: UseOverlaySyncOptions) {
             y: options.scaleWindowRect.value.y,
             w: options.scaleWindowRect.value.w,
             h: Math.min(options.scaleWindowRect.value.h, 40),
+          },
+          vw,
+          vh,
+        );
+      }
+      if (options.layersWindowRect && options.layersWindowRect.value.w > 0) {
+        addEdgeExclusionIfNear(
+          systemGestureExclusions,
+          {
+            x: options.layersWindowRect.value.x,
+            y: options.layersWindowRect.value.y,
+            w: options.layersWindowRect.value.w,
+            h: Math.min(options.layersWindowRect.value.h, 40),
           },
           vw,
           vh,
