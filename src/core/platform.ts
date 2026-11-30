@@ -66,6 +66,7 @@ declare global {
     __PENPAANYWHERE_ON_IFRAME_INTERACT__?: (gridId?: string) => void;
     __PENPAANYWHERE_CLONE_GRID__?: (sourceGridId: string, penpaParam: string) => void;
     __PENPAANYWHERE_HANDLE_DROP__?: (dt: DataTransfer | null) => boolean;
+    __PENPAANYWHERE_TOGGLE_TRAY_MENU__?: () => void;
   }
 }
 
@@ -360,5 +361,14 @@ export async function toggleOsDevtools(targetLabel?: string): Promise<boolean> {
     );
   } catch {
     return false;
+  }
+}
+
+export async function setOsTrayVisible(visible: boolean): Promise<void> {
+  if (detectPlatform() !== 'tauri') return;
+  try {
+    await invokeTauri('set_tray_visible', { visible });
+  } catch (err) {
+    console.warn('[PenpaAnywhere] Failed to toggle tray visibility:', err);
   }
 }

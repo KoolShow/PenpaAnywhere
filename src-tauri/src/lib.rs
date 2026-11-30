@@ -31,8 +31,18 @@ use crate::windows::{
     set_surface_visible, start_surface_drag, update_hit_regions, viewport_ready,
 };
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tauri::{window::Color, AppHandle, Manager, State, Theme, WebviewWindow, WebviewWindowBuilder};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+#[cfg(any(windows, target_os = "macos"))]
+use tauri::{
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter,
+};
+use tauri::{
+    window::Color, AppHandle, Manager, State, Theme, WebviewWindow, WebviewWindowBuilder,
+};
 
 #[tauri::command]
 fn set_window_theme(
@@ -198,6 +208,14 @@ fn get_system_accent_color() -> Option<String> {
     }
 }
 
+#[tauri::command]
+fn set_tray_visible(app: AppHandle, visible: bool) -> Result<(), String> {
+    if let Some(tray) = app.tray_by_id("main-tray") {
+        tray.set_visible(visible).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut initial_viewports = HashMap::new();
@@ -251,6 +269,7 @@ pub fn run() {
             end_surface_drag,
             is_any_app_window_focused,
             focus_window,
+            set_tray_visible,
             attach_target_to_window_under_point,
             detach_target_window,
             detach_all_window_attachments
@@ -302,6 +321,7 @@ pub fn run() {
             let _ = window.set_maximizable(false);
             let _ = window.set_resizable(false);
             let _ = window.set_always_on_top(true);
+            let _ = window.set_skip_taskbar(true);
             let _ = window.set_ignore_cursor_events(false);
             disable_window_transitions(&window);
             fit_overlay_window_to_monitor(&window, resolved_main.as_ref());
@@ -310,6 +330,7 @@ pub fn run() {
             let win_for_evt = window.clone();
             let app_for_close = app_handle.clone();
             let state_for_evt = Arc::clone(&state_for_setup);
+            let refitting_main = Arc::new(AtomicBool::new(false));
             let last_overlay_mon = Arc::new(Mutex::new(
                 window
                     .current_monitor()
@@ -319,6 +340,9 @@ pub fn run() {
             ));
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    if refitting_main.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
                     let (is_overlay, mon_hint) = state_for_evt
                         .lock()
                         .map(|g| {
@@ -334,8 +358,12 @@ pub fn run() {
                         fit_overlay_window_to_monitor(&win_for_evt, mon_hint.as_ref());
                     }
                     emit_safe_area_insets(&win_for_evt, is_overlay, mon_hint.as_ref());
+                    refitting_main.store(false, Ordering::SeqCst);
                 }
                 tauri::WindowEvent::Resized(_) => {
+                    if refitting_main.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
                     let (is_overlay, mon_hint) = state_for_evt
                         .lock()
                         .map(|g| {
@@ -351,8 +379,12 @@ pub fn run() {
                         refit_overlay_if_mismatched(&win_for_evt, mon_hint.as_ref());
                     }
                     emit_safe_area_insets(&win_for_evt, is_overlay, mon_hint.as_ref());
+                    refitting_main.store(false, Ordering::SeqCst);
                 }
                 tauri::WindowEvent::Moved(_) => {
+                    if refitting_main.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let (is_overlay, multi_enabled) = state_for_evt
                         .lock()
                         .map(|g| (g.is_overlay_mode, g.multi_monitor_enabled))
@@ -375,7 +407,9 @@ pub fn run() {
                                 })
                                 .unwrap_or(false);
                             if mon_changed {
+                                refitting_main.store(true, Ordering::SeqCst);
                                 fit_overlay_window_to_monitor(&win_for_evt, None);
+                                refitting_main.store(false, Ordering::SeqCst);
                             }
                         }
                         emit_safe_area_insets(&win_for_evt, true, None);
@@ -404,6 +438,43 @@ pub fn run() {
             );
 
             #[cfg(any(windows, target_os = "macos"))]
+            {
+                let app_for_tray = app_handle.clone();
+                let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                    .tooltip("PenpaAnywhere")
+                    .icon_as_template(cfg!(target_os = "macos"))
+                    .on_tray_icon_event(move |_tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left | MouseButton::Right,
+                            button_state: MouseButtonState::Up,
+                            position,
+                            ..
+                        } = event
+                        {
+                            if let Some(main_win) = app_for_tray.get_webview_window("main") {
+                                let _ = main_win.set_ignore_cursor_events(false);
+                                let _ = main_win.set_focus();
+                            }
+                            let _ = app_for_tray.emit_to(
+                                "main",
+                                "tray-menu-toggle",
+                                (position.x, position.y),
+                            );
+                        }
+                    });
+                if let Some(icon) = app_handle.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                match tray_builder.build(app) {
+                    Ok(tray) => {
+                        let _ = tray.set_visible(false);
+                    }
+                    Err(err) => {
+                        eprintln!("[PenpaAnywhere] Failed to create system tray icon: {err}");
+                    }
+                }
+            }
+
             poller::spawn_overlay_poller(app_handle, state_for_setup);
 
             Ok(())

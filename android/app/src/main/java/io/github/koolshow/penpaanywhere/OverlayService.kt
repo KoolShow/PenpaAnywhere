@@ -48,6 +48,7 @@ class OverlayService : Service() {
         const val CHANNEL_ID = "penpaanywhere_overlay_channel"
         const val NOTIFICATION_ID = 1001
         const val ACTION_TOGGLE_PASSTHROUGH = "io.github.koolshow.penpaanywhere.ACTION_TOGGLE_PASSTHROUGH"
+        const val ACTION_TOGGLE_TRAY_MENU = "io.github.koolshow.penpaanywhere.ACTION_TOGGLE_TRAY_MENU"
         const val ACTION_STOP = "io.github.koolshow.penpaanywhere.ACTION_STOP"
 
         @Volatile
@@ -291,6 +292,17 @@ class OverlayService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE_PASSTHROUGH -> {
                 setClickThroughState(!forceClickThrough)
+            }
+            ACTION_TOGGLE_TRAY_MENU -> {
+                if (forceClickThrough) {
+                    setClickThroughState(false)
+                }
+                mainHandler.post {
+                    webView?.evaluateJavascript(
+                        "window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__ && window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__();",
+                        null,
+                    )
+                }
             }
             ACTION_STOP -> {
                 flushWebStorageAndStop()
@@ -827,6 +839,16 @@ class OverlayService : Service() {
     }
 
     private fun buildNotification(): Notification {
+        val trayIntent = Intent(this, OverlayService::class.java).apply {
+            action = ACTION_TOGGLE_TRAY_MENU
+        }
+        val trayPending = PendingIntent.getService(
+            this,
+            0,
+            trayIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val toggleIntent = Intent(this, OverlayService::class.java).apply {
             action = ACTION_TOGGLE_PASSTHROUGH
         }
@@ -856,6 +878,7 @@ class OverlayService : Service() {
             .setSmallIcon(android.R.drawable.ic_menu_edit)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(status)
+            .setContentIntent(trayPending)
             .setOngoing(true)
             .addAction(
                 0,

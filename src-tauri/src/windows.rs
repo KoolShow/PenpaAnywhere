@@ -291,7 +291,7 @@ pub fn handle_linked_new_window(
         .shadow(false)
         .resizable(false)
         .maximizable(false)
-        .skip_taskbar(false)
+        .skip_taskbar(true)
         .disable_drag_drop_handler()
         .always_on_top(always_on_top);
 
@@ -558,6 +558,7 @@ pub fn set_overlay_window_mode(
         let _ = window.set_resizable(true);
         let _ = window.set_maximizable(true);
         let _ = window.set_shadow(true);
+        let _ = window.set_skip_taskbar(false);
 
         if was_overlay {
             if let Some((pos, size)) = saved_bounds {
@@ -598,6 +599,7 @@ pub fn set_overlay_window_mode(
     let _ = window.set_maximizable(false);
     let _ = window.set_resizable(false);
     let _ = window.set_shadow(false);
+    let _ = window.set_skip_taskbar(true);
     let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
     window
         .set_always_on_top(always_on_top)
