@@ -634,7 +634,6 @@ pub fn update_hit_regions(
     let (label, target_win) = resolve_target_window(&app, &window, target_label)?;
     {
         let mut guard = lock_hit_state(&state.0)?;
-        let multi_enabled = guard.multi_monitor_enabled;
         let vp = guard.viewports.entry(label.clone()).or_default();
         vp.auto_passthrough = enabled;
         vp.force_click_through = force_click_through;
@@ -651,9 +650,7 @@ pub fn update_hit_regions(
         }
         vp.quads = next_quads;
         vp.gizmo_quad = gizmo_quad.filter(|q| q.len() == 4);
-        vp.initialized = label != "main"
-            || (vp.bar_rect.w > 0.0 && vp.bar_rect.h > 0.0)
-            || multi_enabled;
+        vp.initialized = true;
         if !enabled {
             vp.last_ignore = Some(false);
         }
