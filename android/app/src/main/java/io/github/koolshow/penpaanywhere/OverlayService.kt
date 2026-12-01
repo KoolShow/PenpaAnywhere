@@ -1,5 +1,6 @@
 package io.github.koolshow.penpaanywhere
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Paint
@@ -36,6 +38,8 @@ import android.webkit.WebView
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
@@ -417,6 +421,18 @@ class OverlayService : Service() {
             },
             onNotifyFlushComplete = { token ->
                 mainHandler.post { completePendingFlush(token) }
+            },
+            onRequestNotificationPermission = {
+                mainHandler.post { requestNotificationPermissionIfNeeded() }
+            },
+            onGetUserscriptServerUrl = {
+                UserscriptLocalServer.getUrl() ?: ""
+            },
+            onStartUserscriptServer = {
+                UserscriptLocalServer.start(overlayContext, newTask = true) ?: ""
+            },
+            onStopUserscriptServer = {
+                UserscriptLocalServer.stop()
             },
         )
 
@@ -905,6 +921,20 @@ class OverlayService : Service() {
             )
             .addAction(0, getString(R.string.notification_action_stop), stopPending)
             .build()
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        val missingRuntimePermission =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        val notificationsDisabled = !NotificationManagerCompat.from(this).areNotificationsEnabled()
+        if (!missingRuntimePermission && !notificationsDisabled) return
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MainActivity.EXTRA_REQUEST_NOTIFICATION_PERMISSION, true)
+        }
+        startActivity(intent)
     }
 
     private fun flushWebStorageAndStop() {

@@ -26,6 +26,10 @@ interface AndroidOverlayInterface {
   closeOverlay?: () => void;
   pickImage?: () => void;
   notifyFlushComplete?: (token: string) => void;
+  requestNotificationPermission?: () => void;
+  getUserscriptServerUrl?: () => string;
+  startUserscriptServer?: () => string;
+  stopUserscriptServer?: () => void;
 }
 
 export interface AndroidThemeBundle {
@@ -167,33 +171,64 @@ export const USERSCRIPT_PAGES_URL =
 export const TAMPERMONKEY_GUIDE_URL = 'https://www.tampermonkey.net/';
 
 export async function getUserscriptServerUrl(): Promise<string | null> {
-  if (detectPlatform() !== 'tauri') return null;
-  try {
-    return (await invokeTauri<string | null>('get_userscript_server_url')) ?? null;
-  } catch {
-    return null;
+  const platform = detectPlatform();
+  if (platform === 'tauri') {
+    try {
+      return (await invokeTauri<string | null>('get_userscript_server_url')) ?? null;
+    } catch {
+      return null;
+    }
   }
+  if (platform === 'android-overlay' || platform === 'android-app') {
+    try {
+      const url = window.AndroidOverlay?.getUserscriptServerUrl?.();
+      return url && url.trim() ? url.trim() : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export async function startUserscriptServer(): Promise<string | null> {
-  if (detectPlatform() !== 'tauri') {
-    await openExternalLink(USERSCRIPT_PAGES_URL);
-    return null;
+  const platform = detectPlatform();
+  if (platform === 'tauri') {
+    try {
+      return (await invokeTauri<string>('start_userscript_server')) ?? null;
+    } catch (err) {
+      console.warn('[PenpaAnywhere] Failed to start local userscript server:', err);
+      return null;
+    }
   }
-  try {
-    return (await invokeTauri<string>('start_userscript_server')) ?? null;
-  } catch (err) {
-    console.warn('[PenpaAnywhere] Failed to start local userscript server:', err);
-    return null;
+  if (platform === 'android-overlay' || platform === 'android-app') {
+    try {
+      const url = window.AndroidOverlay?.startUserscriptServer?.();
+      return url && url.trim() ? url.trim() : null;
+    } catch (err) {
+      console.warn('[PenpaAnywhere] Failed to start Android userscript server:', err);
+      return null;
+    }
   }
+  await openExternalLink(USERSCRIPT_PAGES_URL);
+  return null;
 }
 
 export async function stopUserscriptServer(): Promise<void> {
-  if (detectPlatform() !== 'tauri') return;
-  try {
-    await invokeTauri('stop_userscript_server');
-  } catch (err) {
-    console.warn('[PenpaAnywhere] Failed to stop local userscript server:', err);
+  const platform = detectPlatform();
+  if (platform === 'tauri') {
+    try {
+      await invokeTauri('stop_userscript_server');
+    } catch (err) {
+      console.warn('[PenpaAnywhere] Failed to stop local userscript server:', err);
+    }
+    return;
+  }
+  if (platform === 'android-overlay' || platform === 'android-app') {
+    try {
+      window.AndroidOverlay?.stopUserscriptServer?.();
+    } catch (err) {
+      console.warn('[PenpaAnywhere] Failed to stop Android userscript server:', err);
+    }
   }
 }
 
@@ -407,5 +442,15 @@ export async function setOsTrayVisible(visible: boolean): Promise<void> {
     await invokeTauri('set_tray_visible', { visible });
   } catch (err) {
     console.warn('[PenpaAnywhere] Failed to toggle tray visibility:', err);
+  }
+}
+
+export function requestAndroidNotificationPermission(): void {
+  const platform = detectPlatform();
+  if (platform !== 'android-overlay' && platform !== 'android-app') return;
+  try {
+    window.AndroidOverlay?.requestNotificationPermission?.();
+  } catch (err) {
+    console.warn('[PenpaAnywhere] Failed to request Android notification permission:', err);
   }
 }

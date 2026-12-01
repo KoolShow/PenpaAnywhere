@@ -8,7 +8,7 @@
     <string name="notification_channel_name">PenpaAnywhere Overlay</string>
     <string name="notification_title">PenpaAnywhere Overlay Running</string>
     <string name="notification_status_passthrough">Status: Click-through locked (tap bar or here to unlock)</string>
-    <string name="notification_status_interactive">Status: Precise touch mask / board interactive</string>
+    <string name="notification_status_interactive">Tap to open tray menu</string>
     <string name="notification_action_unlock">Unlock Board</string>
     <string name="notification_action_lock">Lock Click-through</string>
     <string name="notification_action_stop">Close Overlay</string>

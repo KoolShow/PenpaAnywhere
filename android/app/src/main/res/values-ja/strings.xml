@@ -8,7 +8,7 @@
     <string name="notification_channel_name">PenpaAnywhere オーバーレイ</string>
     <string name="notification_title">PenpaAnywhere オーバーレイ実行中</string>
     <string name="notification_status_passthrough">状態: 透過固定中（バーまたは通知で解除）</string>
-    <string name="notification_status_interactive">状態: 精密マスク透過 / 盤面操作可能</string>
+    <string name="notification_status_interactive">タップしてトレイメニューを開く</string>
     <string name="notification_action_unlock">透過を解除</string>
     <string name="notification_action_lock">透過を固定</string>
     <string name="notification_action_stop">終了</string>

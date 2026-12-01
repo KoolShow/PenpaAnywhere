@@ -1,6 +1,8 @@
 package io.github.koolshow.penpaanywhere
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
@@ -27,6 +29,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -40,6 +43,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_OPEN_IMAGE_MODE = "io.github.koolshow.penpaanywhere.EXTRA_OPEN_IMAGE_MODE"
+        const val EXTRA_REQUEST_NOTIFICATION_PERMISSION =
+            "io.github.koolshow.penpaanywhere.EXTRA_REQUEST_NOTIFICATION_PERMISSION"
     }
 
     private var inAppWebView: WebView? = null
@@ -84,11 +89,59 @@ class MainActivity : AppCompatActivity() {
     private val overlayPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (Settings.canDrawOverlays(this)) {
-                startOverlayAndMinimize()
+                requestNotificationPermissionFlow(allowOpenSettings = false) {
+                    startOverlayAndMinimize()
+                }
             } else {
                 Toast.makeText(this, getString(R.string.toast_overlay_permission_required), Toast.LENGTH_SHORT).show()
             }
         }
+
+    private var pendingNotificationAction: (() -> Unit)? = null
+    private var pendingNotificationAllowSettings: Boolean = false
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val action = pendingNotificationAction
+            val allowSettings = pendingNotificationAllowSettings
+            pendingNotificationAction = null
+            pendingNotificationAllowSettings = false
+            if (!granted && allowSettings && !NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+                openAppNotificationSettings()
+            }
+            action?.invoke()
+        }
+
+    private fun openAppNotificationSettings() {
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+            } else {
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            Log.w("PenpaAnywhereWeb", "Failed to open app notification settings", e)
+        }
+    }
+
+    private fun requestNotificationPermissionFlow(allowOpenSettings: Boolean, onDone: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingNotificationAction = onDone
+            pendingNotificationAllowSettings = allowOpenSettings
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        if (allowOpenSettings && !NotificationManagerCompat.from(this).areNotificationsEnabled()) {
+            openAppNotificationSettings()
+        }
+        onDone()
+    }
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
@@ -170,6 +223,11 @@ class MainActivity : AppCompatActivity() {
         val incomingLink = extractIncomingLink(intent)
         if (incomingLink != null) {
             handleIncomingLink(incomingLink)
+        } else if (intent?.getBooleanExtra(EXTRA_REQUEST_NOTIFICATION_PERMISSION, false) == true) {
+            showLauncherUi()
+            requestNotificationPermissionFlow(allowOpenSettings = true) {
+                if (OverlayService.isRunning) moveTaskToBack(true)
+            }
         } else if (intent?.getBooleanExtra(EXTRA_OPEN_IMAGE_MODE, false) == true) {
             openInAppWebView()
         } else {
@@ -183,6 +241,12 @@ class MainActivity : AppCompatActivity() {
         val incomingLink = extractIncomingLink(intent)
         if (incomingLink != null) {
             handleIncomingLink(incomingLink)
+            return
+        }
+        if (intent.getBooleanExtra(EXTRA_REQUEST_NOTIFICATION_PERMISSION, false)) {
+            requestNotificationPermissionFlow(allowOpenSettings = true) {
+                if (OverlayService.isRunning) moveTaskToBack(true)
+            }
             return
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_IMAGE_MODE, false) && inAppWebView == null) {
@@ -328,7 +392,9 @@ class MainActivity : AppCompatActivity() {
             overlayPermissionLauncher.launch(intent)
             return
         }
-        startOverlayAndMinimize()
+        requestNotificationPermissionFlow(allowOpenSettings = false) {
+            startOverlayAndMinimize()
+        }
     }
 
 
@@ -399,6 +465,18 @@ class MainActivity : AppCompatActivity() {
             onClose = { runOnUiThread { closeInAppWebView() } },
             onPickImage = { runOnUiThread { directImageLauncher.launch("image/*") } },
             onNotifyFlushComplete = { token -> runOnUiThread { completePendingFlush(token) } },
+            onRequestNotificationPermission = {
+                runOnUiThread { requestNotificationPermissionFlow(allowOpenSettings = true) {} }
+            },
+            onGetUserscriptServerUrl = {
+                UserscriptLocalServer.getUrl() ?: ""
+            },
+            onStartUserscriptServer = {
+                UserscriptLocalServer.start(this, newTask = false) ?: ""
+            },
+            onStopUserscriptServer = {
+                UserscriptLocalServer.stop()
+            },
         )
         val wv = OverlayWebViewFactory.create(
             context = this,

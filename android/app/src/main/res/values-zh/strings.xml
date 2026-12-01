@@ -8,7 +8,7 @@
     <string name="notification_channel_name">PenpaAnywhere 透明叠加层</string>
     <string name="notification_title">PenpaAnywhere 叠加层运行中</string>
     <string name="notification_status_passthrough">当前：题板已穿透（点顶栏或此通知恢复）</string>
-    <string name="notification_status_interactive">当前：精确蒙版穿透 / 元素区可交互</string>
+    <string name="notification_status_interactive">点击展开托盘菜单</string>
     <string name="notification_action_unlock">恢复题板交互</string>
     <string name="notification_action_lock">锁定题板穿透</string>
     <string name="notification_action_stop">关闭叠加层</string>

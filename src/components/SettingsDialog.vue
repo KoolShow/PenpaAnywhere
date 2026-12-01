@@ -10,6 +10,7 @@ import type { UnavailableReasonKey } from '../core/unavailable';
 import {
   getUserscriptServerUrl,
   openExternalLink,
+  requestAndroidNotificationPermission,
   setAndroidKeyboardFocusable,
   startUserscriptServer,
   stopUserscriptServer,
@@ -113,7 +114,7 @@ const userscriptServerBusy = ref(false);
 
 async function openUserscriptModal() {
   userscriptModalOpen.value = true;
-  if (props.platform === 'tauri') {
+  if (props.platform === 'tauri' || isAndroidPlatform.value) {
     userscriptServerUrl.value = await getUserscriptServerUrl();
   }
 }
@@ -134,15 +135,36 @@ async function handleToggleOfflineServer() {
   }
 }
 
+const isAndroidPlatform = computed(
+  () => props.platform === 'android-overlay' || props.platform === 'android-app',
+);
+
 const canUseTrayMode = computed(
   () => props.platform === 'tauri' || props.platform === 'android-overlay',
 );
 
 const controlSurfaceOptions = computed<Array<{ value: ControlSurfaceMode; label: string }>>(() => [
   { value: 'bar-only', label: messages.value.settings.controlSurfaceBarOnly },
-  { value: 'both', label: messages.value.settings.controlSurfaceBoth },
-  { value: 'tray-only', label: messages.value.settings.controlSurfaceTrayOnly },
+  {
+    value: 'both',
+    label: isAndroidPlatform.value
+      ? messages.value.settings.controlSurfaceBothAndroid
+      : messages.value.settings.controlSurfaceBoth,
+  },
+  {
+    value: 'tray-only',
+    label: isAndroidPlatform.value
+      ? messages.value.settings.controlSurfaceTrayOnlyAndroid
+      : messages.value.settings.controlSurfaceTrayOnly,
+  },
 ]);
+
+function handleSelectControlSurfaceMode(mode: ControlSurfaceMode) {
+  emit('update:controlSurfaceMode', mode);
+  if (isAndroidPlatform.value && (mode === 'both' || mode === 'tray-only')) {
+    requestAndroidNotificationPermission();
+  }
+}
 
 const previewToolbarState: ElementToolbarState = {
   mode: 'preview',
@@ -541,7 +563,7 @@ onBeforeUnmount(() => {
                   class="ac-lang-seg-btn"
                   :class="{ active: controlSurfaceMode === opt.value }"
                   :aria-pressed="controlSurfaceMode === opt.value"
-                  @click="emit('update:controlSurfaceMode', opt.value)"
+                  @click="handleSelectControlSurfaceMode(opt.value)"
                 >
                   {{ opt.label }}
                 </button>
@@ -884,7 +906,7 @@ onBeforeUnmount(() => {
 
               <div class="ac-submodal-footer">
                 <button
-                  v-if="platform === 'tauri'"
+                  v-if="platform === 'tauri' || isAndroidPlatform"
                   type="button"
                   class="ac-btn action"
                   :class="userscriptServerUrl ? 'danger' : 'primary'"

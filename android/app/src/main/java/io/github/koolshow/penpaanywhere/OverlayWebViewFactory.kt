@@ -184,6 +184,10 @@ object OverlayWebViewFactory {
         private val onClose: () -> Unit,
         private val onPickImage: () -> Unit,
         private val onNotifyFlushComplete: (String) -> Unit = {},
+        private val onRequestNotificationPermission: () -> Unit = {},
+        private val onGetUserscriptServerUrl: () -> String = { "" },
+        private val onStartUserscriptServer: () -> String = { "" },
+        private val onStopUserscriptServer: () -> Unit = {},
     ) {
         @JavascriptInterface
         fun isOverlayMode(): Boolean = overlayMode
@@ -253,6 +257,22 @@ object OverlayWebViewFactory {
         @JavascriptInterface
         fun notifyFlushComplete(token: String) {
             onNotifyFlushComplete(token)
+        }
+
+        @JavascriptInterface
+        fun requestNotificationPermission() {
+            onRequestNotificationPermission()
+        }
+
+        @JavascriptInterface
+        fun getUserscriptServerUrl(): String = onGetUserscriptServerUrl()
+
+        @JavascriptInterface
+        fun startUserscriptServer(): String = onStartUserscriptServer()
+
+        @JavascriptInterface
+        fun stopUserscriptServer() {
+            onStopUserscriptServer()
         }
     }
 
