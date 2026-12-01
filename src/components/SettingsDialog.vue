@@ -362,6 +362,8 @@ function clearCss() {
   emit('update:customCss', '');
 }
 
+const appVersionDisplay = __APP_VERSION_DISPLAY__;
+
 onBeforeUnmount(() => {
   clearHighlightFlash();
   finishCssResize();
@@ -811,7 +813,10 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="ac-setting-row">
-              <div class="ac-setting-label">{{ messages.settings.linksLabel }}</div>
+              <div>
+                <div class="ac-setting-label">{{ messages.settings.linksLabel }}</div>
+                <div class="ac-setting-desc ac-version-text">{{ appVersionDisplay }}</div>
+              </div>
               <div class="ac-setting-actions">
                 <button type="button" class="ac-btn action tonal" @click="handleOpenExternal(GITHUB_REPO_URL)">
                   <span>{{ messages.settings.githubLink }}</span>
@@ -1085,6 +1090,13 @@ onBeforeUnmount(() => {
 .ac-setting-row > div:first-child {
   flex: 1 1 220px;
   min-width: 0;
+}
+
+.ac-version-text {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  user-select: text;
+  -webkit-user-select: text;
+  word-break: break-word;
 }
 
 .ac-hue-row {
