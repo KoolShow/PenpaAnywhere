@@ -93,6 +93,47 @@ class MainActivity : AppCompatActivity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
+    private fun extractIncomingLink(intent: Intent?): String? {
+        if (intent == null) return null
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> intent.dataString?.takeIf { it.isNotBlank() }
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+            else -> null
+        }
+    }
+
+    private fun deliverLinkToInAppWebView(rawUrl: String, delayMs: Long = 0L) {
+        val quoted = JSONObject.quote(rawUrl)
+        val js =
+            "(function(u){if(typeof window.__PENPAANYWHERE_OPEN_LINK__==='function'){window.__PENPAANYWHERE_OPEN_LINK__(u);}else{(window.__PENPAANYWHERE_PENDING_LINKS__=window.__PENPAANYWHERE_PENDING_LINKS__||[]).push(u);}})($quoted);"
+        val runnable = Runnable {
+            inAppWebView?.evaluateJavascript(js, null)
+        }
+        if (delayMs > 0L) {
+            flushHandler.postDelayed(runnable, delayMs)
+        } else {
+            inAppWebView?.post(runnable)
+        }
+    }
+
+    private fun handleIncomingLink(rawUrl: String): Boolean {
+        if (OverlayService.isRunning) {
+            val svcIntent = Intent(this, OverlayService::class.java).apply {
+                action = OverlayService.ACTION_OPEN_DEEP_LINK
+                putExtra(OverlayService.EXTRA_DEEP_LINK_URL, rawUrl)
+            }
+            startService(svcIntent)
+            moveTaskToBack(true)
+            return true
+        }
+        val wasClosed = inAppWebView == null
+        if (wasClosed) {
+            openInAppWebView()
+        }
+        deliverLinkToInAppWebView(rawUrl, if (wasClosed) 800L else 0L)
+        return true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
@@ -126,7 +167,10 @@ class MainActivity : AppCompatActivity() {
                 }
             },
         )
-        if (intent?.getBooleanExtra(EXTRA_OPEN_IMAGE_MODE, false) == true) {
+        val incomingLink = extractIncomingLink(intent)
+        if (incomingLink != null) {
+            handleIncomingLink(incomingLink)
+        } else if (intent?.getBooleanExtra(EXTRA_OPEN_IMAGE_MODE, false) == true) {
             openInAppWebView()
         } else {
             showLauncherUi()
@@ -136,6 +180,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val incomingLink = extractIncomingLink(intent)
+        if (incomingLink != null) {
+            handleIncomingLink(incomingLink)
+            return
+        }
         if (intent.getBooleanExtra(EXTRA_OPEN_IMAGE_MODE, false) && inAppWebView == null) {
             openInAppWebView()
         }

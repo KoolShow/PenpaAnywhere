@@ -49,6 +49,8 @@ class OverlayService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_TOGGLE_PASSTHROUGH = "io.github.koolshow.penpaanywhere.ACTION_TOGGLE_PASSTHROUGH"
         const val ACTION_TOGGLE_TRAY_MENU = "io.github.koolshow.penpaanywhere.ACTION_TOGGLE_TRAY_MENU"
+        const val ACTION_OPEN_DEEP_LINK = "io.github.koolshow.penpaanywhere.ACTION_OPEN_DEEP_LINK"
+        const val EXTRA_DEEP_LINK_URL = "io.github.koolshow.penpaanywhere.EXTRA_DEEP_LINK_URL"
         const val ACTION_STOP = "io.github.koolshow.penpaanywhere.ACTION_STOP"
 
         @Volatile
@@ -302,6 +304,18 @@ class OverlayService : Service() {
                         "window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__ && window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__();",
                         null,
                     )
+                }
+            }
+            ACTION_OPEN_DEEP_LINK -> {
+                val rawUrl = intent.getStringExtra(EXTRA_DEEP_LINK_URL)
+                if (!rawUrl.isNullOrBlank()) {
+                    val quoted = JSONObject.quote(rawUrl)
+                    mainHandler.post {
+                        webView?.evaluateJavascript(
+                            "(function(u){if(typeof window.__PENPAANYWHERE_OPEN_LINK__==='function'){window.__PENPAANYWHERE_OPEN_LINK__(u);}else{(window.__PENPAANYWHERE_PENDING_LINKS__=window.__PENPAANYWHERE_PENDING_LINKS__||[]).push(u);}})($quoted);",
+                            null,
+                        )
+                    }
                 }
             }
             ACTION_STOP -> {
