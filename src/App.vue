@@ -42,6 +42,8 @@ import {
   type WorldElement,
 } from './core/canvasItems';
 import { awaitPendingMediaDbWrites } from './core/canvasMediaDb';
+import { extractImportableUrlFromDeepLink } from './core/deepLink';
+import { invokeTauri } from './core/sharedHost';
 import {
   DEFAULT_SIMPLE_OVERLAY_RESET_HOTKEY,
   matchesHotkey,
@@ -799,6 +801,53 @@ function resolveGridBridge(gridId: string): PenpaIframeBridge | null {
   return scene.gridBridges.value.get(gridId) ?? null;
 }
 
+const pendingGridImports = new Map<string, string>();
+
+async function tryFlushPendingGridImport(gridId: string): Promise<void> {
+  const url = pendingGridImports.get(gridId);
+  if (!url) return;
+  const bridge = resolveGridBridge(gridId);
+  if (!bridge || !bridge.isReady() || !bridge.importUrl) return;
+  pendingGridImports.delete(gridId);
+  const ok = await bridge.importUrl(url);
+  showHostToast(ok ? messages.value.deepLink.imported : messages.value.deepLink.failed);
+}
+
+function handleIncomingDeepLink(rawUrl: string): void {
+  const importUrl = extractImportableUrlFromDeepLink(rawUrl);
+  if (!importUrl) {
+    showHostToast(messages.value.deepLink.invalidUrl);
+    return;
+  }
+  let targetId: string;
+  if (fullCanvasEnabled.value) {
+    pendingSpawnMonitorId = multiMonitor.mainMonitor.value?.id ?? null;
+    targetId = scene.addPenpaGrid();
+    pendingSpawnMonitorId = null;
+  } else {
+    targetId =
+      scene.simpleOverlayGrid.value?.id ??
+      scene.gridElements.value[0]?.id ??
+      scene.addPenpaGrid();
+    const target = scene.gridElements.value.find((g) => g.id === targetId);
+    if (target && !target.visible) {
+      scene.updateElement(targetId, { visible: true });
+    }
+  }
+  pendingGridImports.set(targetId, importUrl);
+  void tryFlushPendingGridImport(targetId);
+}
+
+watch(
+  [scene.gridBridges, multiMonitor.linkedDockBridges],
+  () => {
+    for (const gridId of Array.from(pendingGridImports.keys())) {
+      void tryFlushPendingGridImport(gridId);
+    }
+  },
+  { deep: true },
+);
+
 function resolveActiveBridge(): PenpaIframeBridge | null {
   if (!multiMonitor.nativeDocksActive.value) {
     return scene.activeBridge.value;
@@ -1318,6 +1367,8 @@ function onVisibilityChange() {
 let unlistenOverlayCursor: (() => void) | null = null;
 let unlistenWindowFocus: (() => void) | null = null;
 let unlistenTrayToggle: (() => void) | null = null;
+let unlistenSecondInstance: (() => void) | null = null;
+let unlistenDeepLink: (() => void) | null = null;
 let uninstallAnchorTracker: (() => void) | null = null;
 
 const mainNotification = computed(() => {
@@ -1483,6 +1534,15 @@ onMounted(async () => {
     trayAnchorPos.value = null;
     trayMenuOpen.value = !trayMenuOpen.value;
   };
+  window.__PENPAANYWHERE_OPEN_LINK__ = (rawUrl: string) => {
+    handleIncomingDeepLink(rawUrl);
+  };
+  if (Array.isArray(window.__PENPAANYWHERE_PENDING_LINKS__) && window.__PENPAANYWHERE_PENDING_LINKS__.length > 0) {
+    const queued = window.__PENPAANYWHERE_PENDING_LINKS__.splice(0);
+    for (const raw of queued) {
+      handleIncomingDeepLink(raw);
+    }
+  }
 
   isDebugBuild = await getIsDebugBuild();
   window.__PENPAANYWHERE_IS_DEBUG__ = isDebugBuild;
@@ -1514,6 +1574,27 @@ onMounted(async () => {
         }
         trayMenuOpen.value = !trayMenuOpen.value;
       });
+      unlistenSecondInstance = await listen('second-instance-activated', () => {
+        if (backdropMode.value === 'overlay' && controlSurfaceMode.value === 'tray-only') {
+          trayAnchorPos.value = null;
+          trayMenuOpen.value = true;
+        }
+      });
+      unlistenDeepLink = await listen<string>('deep-link-open', (ev) => {
+        if (typeof ev.payload === 'string') {
+          handleIncomingDeepLink(ev.payload);
+        }
+      });
+      try {
+        const pendingUrls = await invokeTauri<string[]>('consume_pending_deep_links');
+        if (Array.isArray(pendingUrls)) {
+          for (const raw of pendingUrls) {
+            handleIncomingDeepLink(raw);
+          }
+        }
+      } catch {
+        // ignore
+      }
     } catch {
       // ignore
     }
@@ -1551,6 +1632,12 @@ onBeforeUnmount(() => {
   unlistenWindowFocus = null;
   unlistenTrayToggle?.();
   unlistenTrayToggle = null;
+  unlistenSecondInstance?.();
+  unlistenSecondInstance = null;
+  unlistenDeepLink?.();
+  unlistenDeepLink = null;
+  pendingGridImports.clear();
+  delete window.__PENPAANYWHERE_OPEN_LINK__;
   delete window.__PENPAANYWHERE_TOGGLE_TRAY_MENU__;
   delete window.__PENPAANYWHERE_ON_ANDROID_IMAGE__;
   delete window.__PENPAANYWHERE_ON_CLICK_THROUGH__;

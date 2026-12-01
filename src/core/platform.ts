@@ -67,6 +67,8 @@ declare global {
     __PENPAANYWHERE_CLONE_GRID__?: (sourceGridId: string, penpaParam: string) => void;
     __PENPAANYWHERE_HANDLE_DROP__?: (dt: DataTransfer | null) => boolean;
     __PENPAANYWHERE_TOGGLE_TRAY_MENU__?: () => void;
+    __PENPAANYWHERE_OPEN_LINK__?: (rawUrl: string) => void;
+    __PENPAANYWHERE_PENDING_LINKS__?: string[];
   }
 }
 
@@ -157,6 +159,41 @@ export function isAllowedExternalHttpUrl(rawUrl: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+export const USERSCRIPT_PAGES_URL =
+  'https://koolshow.github.io/PenpaAnywhere/penpaanywhere.user.js';
+export const TAMPERMONKEY_GUIDE_URL = 'https://www.tampermonkey.net/';
+
+export async function getUserscriptServerUrl(): Promise<string | null> {
+  if (detectPlatform() !== 'tauri') return null;
+  try {
+    return (await invokeTauri<string | null>('get_userscript_server_url')) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function startUserscriptServer(): Promise<string | null> {
+  if (detectPlatform() !== 'tauri') {
+    await openExternalLink(USERSCRIPT_PAGES_URL);
+    return null;
+  }
+  try {
+    return (await invokeTauri<string>('start_userscript_server')) ?? null;
+  } catch (err) {
+    console.warn('[PenpaAnywhere] Failed to start local userscript server:', err);
+    return null;
+  }
+}
+
+export async function stopUserscriptServer(): Promise<void> {
+  if (detectPlatform() !== 'tauri') return;
+  try {
+    await invokeTauri('stop_userscript_server');
+  } catch (err) {
+    console.warn('[PenpaAnywhere] Failed to stop local userscript server:', err);
   }
 }
 

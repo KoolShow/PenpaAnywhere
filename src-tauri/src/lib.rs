@@ -36,13 +36,138 @@ use std::sync::{
     Arc, Mutex,
 };
 #[cfg(any(windows, target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter,
+    window::Color, AppHandle, Emitter, Manager, State, Theme, WebviewWindow, WebviewWindowBuilder,
 };
-use tauri::{
-    window::Color, AppHandle, Manager, State, Theme, WebviewWindow, WebviewWindowBuilder,
-};
+use tauri_plugin_deep_link::DeepLinkExt;
+
+#[derive(Default)]
+struct PendingDeepLinks(Mutex<(bool, Vec<String>)>);
+
+fn is_deep_link_arg(arg: &str) -> bool {
+    arg.trim().to_ascii_lowercase().starts_with("penpaanywhere://")
+}
+
+fn dispatch_or_queue_deep_links(app: &AppHandle, urls: Vec<String>) {
+    let filtered: Vec<String> = urls
+        .into_iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| is_deep_link_arg(u))
+        .collect();
+    if filtered.is_empty() {
+        return;
+    }
+    let state = app.state::<PendingDeepLinks>();
+    let should_emit = if let Ok(mut guard) = state.0.lock() {
+        if guard.0 {
+            true
+        } else {
+            guard.1.extend(filtered.clone());
+            false
+        }
+    } else {
+        true
+    };
+    if should_emit {
+        for url in filtered {
+            let _ = app.emit_to("main", "deep-link-open", url);
+        }
+    }
+}
+
+const BUNDLED_USERSCRIPT: &str = include_str!("../../public/penpaanywhere.user.js");
+
+struct ActiveUserscriptServer {
+    port: u16,
+    stop_flag: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct UserscriptServerState(Mutex<Option<ActiveUserscriptServer>>);
+
+#[tauri::command]
+fn get_userscript_server_url(state: State<'_, UserscriptServerState>) -> Option<String> {
+    let guard = state.0.lock().ok()?;
+    guard
+        .as_ref()
+        .map(|srv| format!("http://127.0.0.1:{}/penpaanywhere.user.js", srv.port))
+}
+
+#[tauri::command]
+fn start_userscript_server(state: State<'_, UserscriptServerState>) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    {
+        let guard = state.0.lock().map_err(|_| "userscript server lock poisoned".to_string())?;
+        if let Some(existing) = guard.as_ref() {
+            let url = format!("http://127.0.0.1:{}/penpaanywhere.user.js", existing.port);
+            open_external_url(url.clone())?;
+            return Ok(url);
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop_flag);
+
+    std::thread::spawn(move || {
+        let body = BUNDLED_USERSCRIPT.as_bytes();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        while !stop_for_thread.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    {
+        let mut guard = state.0.lock().map_err(|_| "userscript server lock poisoned".to_string())?;
+        *guard = Some(ActiveUserscriptServer { port, stop_flag });
+    }
+
+    let url = format!("http://127.0.0.1:{port}/penpaanywhere.user.js");
+    open_external_url(url.clone())?;
+    Ok(url)
+}
+
+#[tauri::command]
+fn stop_userscript_server(state: State<'_, UserscriptServerState>) -> Result<(), String> {
+    let mut guard = state.0.lock().map_err(|_| "userscript server lock poisoned".to_string())?;
+    if let Some(active) = guard.take() {
+        active.stop_flag.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn consume_pending_deep_links(state: State<'_, PendingDeepLinks>) -> Vec<String> {
+    if let Ok(mut guard) = state.0.lock() {
+        guard.0 = true;
+        std::mem::take(&mut guard.1)
+    } else {
+        Vec::new()
+    }
+}
 
 #[tauri::command]
 fn set_window_theme(
@@ -240,8 +365,24 @@ pub fn run() {
     let state_for_setup = Arc::clone(&shared_state);
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.unminimize();
+                let _ = main_win.show();
+                let _ = main_win.set_focus();
+            }
+            let urls: Vec<String> = args.into_iter().filter(|a| is_deep_link_arg(a)).collect();
+            if !urls.is_empty() {
+                dispatch_or_queue_deep_links(app, urls);
+            } else {
+                let _ = app.emit_to("main", "second-instance-activated", ());
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
         .manage(AppOverlayState(shared_state))
         .manage(AttachmentTrackerState::default())
+        .manage(PendingDeepLinks::default())
+        .manage(UserscriptServerState::default())
         .invoke_handler(tauri::generate_handler![
             set_click_through,
             set_always_on_top,
@@ -272,7 +413,11 @@ pub fn run() {
             set_tray_visible,
             attach_target_to_window_under_point,
             detach_target_window,
-            detach_all_window_attachments
+            detach_all_window_attachments,
+            consume_pending_deep_links,
+            get_userscript_server_url,
+            start_userscript_server,
+            stop_userscript_server
         ])
         .setup(move |app| {
             let app_handle = app.handle().clone();
@@ -442,7 +587,6 @@ pub fn run() {
                 let app_for_tray = app_handle.clone();
                 let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                     .tooltip("PenpaAnywhere")
-                    .icon_as_template(cfg!(target_os = "macos"))
                     .on_tray_icon_event(move |_tray, event| {
                         if let TrayIconEvent::Click {
                             button: MouseButton::Left | MouseButton::Right,
@@ -452,7 +596,6 @@ pub fn run() {
                         } = event
                         {
                             if let Some(main_win) = app_for_tray.get_webview_window("main") {
-                                let _ = main_win.set_ignore_cursor_events(false);
                                 let _ = main_win.set_focus();
                             }
                             let _ = app_for_tray.emit_to(
@@ -463,7 +606,11 @@ pub fn run() {
                         }
                     });
                 if let Some(icon) = app_handle.default_window_icon().cloned() {
-                    tray_builder = tray_builder.icon(icon);
+                    if cfg!(target_os = "macos") {
+                        tray_builder = tray_builder.icon_templated(icon);
+                    } else {
+                        tray_builder = tray_builder.icon(icon);
+                    }
                 }
                 match tray_builder.build(app) {
                     Ok(tray) => {
@@ -474,6 +621,39 @@ pub fn run() {
                     }
                 }
             }
+
+            // Deep-link scheme registration & cold/warm URL listener
+            #[cfg(windows)]
+            {
+                let _ = app.deep_link().register("penpaanywhere");
+            }
+            let mut initial_deep_links: Vec<String> = std::env::args()
+                .skip(1)
+                .filter(|a| is_deep_link_arg(a))
+                .collect();
+            if let Ok(Some(current_urls)) = app.deep_link().get_current() {
+                for u in current_urls {
+                    let s = u.to_string();
+                    if is_deep_link_arg(&s) && !initial_deep_links.contains(&s) {
+                        initial_deep_links.push(s);
+                    }
+                }
+            }
+            if !initial_deep_links.is_empty() {
+                dispatch_or_queue_deep_links(&app_handle, initial_deep_links);
+            }
+            let app_for_deep_link = app_handle.clone();
+            app.deep_link().on_open_url(move |event| {
+                let urls: Vec<String> = event.urls().into_iter().map(|u| u.to_string()).collect();
+                if !urls.is_empty() {
+                    if let Some(main_win) = app_for_deep_link.get_webview_window("main") {
+                        let _ = main_win.unminimize();
+                        let _ = main_win.show();
+                        let _ = main_win.set_focus();
+                    }
+                    dispatch_or_queue_deep_links(&app_for_deep_link, urls);
+                }
+            });
 
             poller::spawn_overlay_poller(app_handle, state_for_setup);
 

@@ -8,9 +8,14 @@ import MdSlider from './MdSlider.vue';
 import ElementToolbar, { type ElementToolbarState } from './ElementToolbar.vue';
 import type { UnavailableReasonKey } from '../core/unavailable';
 import {
+  getUserscriptServerUrl,
   openExternalLink,
   setAndroidKeyboardFocusable,
+  startUserscriptServer,
+  stopUserscriptServer,
   supportsOverlaySwitch,
+  TAMPERMONKEY_GUIDE_URL,
+  USERSCRIPT_PAGES_URL,
   type RuntimePlatform,
 } from '../core/platform';
 import {
@@ -102,6 +107,32 @@ const buttonDisplayOptions = computed<Array<{ value: ButtonDisplayMode; label: s
 ]);
 
 const activeSubPage = ref<'main' | 'bar-customize'>('main');
+const userscriptModalOpen = ref(false);
+const userscriptServerUrl = ref<string | null>(null);
+const userscriptServerBusy = ref(false);
+
+async function openUserscriptModal() {
+  userscriptModalOpen.value = true;
+  if (props.platform === 'tauri') {
+    userscriptServerUrl.value = await getUserscriptServerUrl();
+  }
+}
+
+async function handleToggleOfflineServer() {
+  if (userscriptServerBusy.value) return;
+  userscriptServerBusy.value = true;
+  try {
+    if (userscriptServerUrl.value) {
+      await stopUserscriptServer();
+      userscriptServerUrl.value = null;
+    } else {
+      const url = await startUserscriptServer();
+      userscriptServerUrl.value = url;
+    }
+  } finally {
+    userscriptServerBusy.value = false;
+  }
+}
 
 const canUseTrayMode = computed(
   () => props.platform === 'tauri' || props.platform === 'android-overlay',
@@ -274,6 +305,7 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) {
+      userscriptModalOpen.value = false;
       activeSubPage.value = 'main';
       finishCssResize();
       setAndroidKeyboardFocusable(false);
@@ -300,6 +332,10 @@ function closeDialog() {
 }
 
 function handleEscapeKey() {
+  if (userscriptModalOpen.value) {
+    userscriptModalOpen.value = false;
+    return;
+  }
   if (activeSubPage.value !== 'main') {
     activeSubPage.value = 'main';
     return;
@@ -758,8 +794,22 @@ onBeforeUnmount(() => {
 
           <div class="ac-divider" />
 
-          <!-- Section 3: About & External Links (GitHub & Issues) -->
+          <!-- Section 3: Browser Enhancement & About Links -->
           <div class="ac-setting-section">
+            <div class="ac-setting-row">
+              <div>
+                <div class="ac-setting-label">{{ messages.settings.userscriptLabel }}</div>
+                <div class="ac-setting-desc">{{ messages.settings.userscriptDesc }}</div>
+              </div>
+              <button
+                type="button"
+                class="ac-btn action tonal"
+                @click="openUserscriptModal"
+              >
+                <span>{{ messages.settings.userscriptOpenBtn }}</span>
+              </button>
+            </div>
+
             <div class="ac-setting-row">
               <div class="ac-setting-label">{{ messages.settings.linksLabel }}</div>
               <div class="ac-setting-actions">
@@ -775,6 +825,88 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
+
+        <!-- Userscript Install Modal -->
+        <Transition name="ac-settings-modal">
+          <div
+            v-if="userscriptModalOpen"
+            class="ac-submodal-backdrop"
+            @pointerdown.self="userscriptModalOpen = false"
+          >
+            <div
+              class="ac-submodal-card"
+              role="dialog"
+              aria-modal="true"
+              :aria-label="messages.settings.userscriptModalTitle"
+            >
+              <div class="ac-submodal-header">
+                <div class="ac-settings-title">{{ messages.settings.userscriptModalTitle }}</div>
+                <button
+                  type="button"
+                  class="ac-icon-btn xs"
+                  :title="messages.settings.close"
+                  :aria-label="messages.settings.close"
+                  @click="userscriptModalOpen = false"
+                >
+                  <MdIcon name="close" :size="17" />
+                </button>
+              </div>
+
+              <div class="ac-submodal-body">
+                <p class="ac-submodal-text">{{ messages.settings.userscriptModalDesc }}</p>
+                <div>
+                  <button
+                    type="button"
+                    class="ac-btn action"
+                    @click="handleOpenExternal(TAMPERMONKEY_GUIDE_URL)"
+                  >
+                    <span>{{ messages.settings.userscriptGuideLink }}</span>
+                    <MdIcon name="open_in_new" :size="14" />
+                  </button>
+                </div>
+
+                <div v-if="userscriptServerUrl" class="ac-submodal-server-box">
+                  <div class="ac-setting-desc">{{ messages.settings.userscriptServerRunning }}</div>
+                  <button
+                    type="button"
+                    class="ac-submodal-url-btn"
+                    @click="handleOpenExternal(userscriptServerUrl)"
+                  >
+                    <code>{{ userscriptServerUrl }}</code>
+                  </button>
+                </div>
+              </div>
+
+              <div class="ac-submodal-footer">
+                <button
+                  v-if="platform === 'tauri'"
+                  type="button"
+                  class="ac-btn action"
+                  :class="userscriptServerUrl ? 'danger' : 'primary'"
+                  :disabled="userscriptServerBusy"
+                  @click="handleToggleOfflineServer"
+                >
+                  <span>
+                    {{
+                      userscriptServerUrl
+                        ? messages.settings.userscriptStopServer
+                        : messages.settings.userscriptInstallOffline
+                    }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="ac-btn action"
+                  :class="{ primary: platform !== 'tauri', tonal: platform === 'tauri' }"
+                  @click="handleOpenExternal(USERSCRIPT_PAGES_URL)"
+                >
+                  <span>{{ messages.settings.userscriptInstallOnline }}</span>
+                  <MdIcon name="open_in_new" :size="14" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </Transition>
       </section>
     </div>
   </Transition>
@@ -823,6 +955,7 @@ onBeforeUnmount(() => {
 }
 
 .ac-settings-card {
+  position: relative;
   flex-shrink: 0;
   width: min(560px, calc((100vw - var(--ac-safe-left, 0px) - var(--ac-safe-right, 0px) - 32px) / var(--ac-ui-scale, 1)));
   max-height: calc(
@@ -1321,5 +1454,85 @@ onBeforeUnmount(() => {
   align-items: center;
   padding-top: 16px;
   padding-bottom: 16px;
+}
+
+.ac-submodal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--md-sys-color-scrim) 52%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+.ac-submodal-card {
+  width: min(390px, 100%);
+  border-radius: 18px;
+  background: var(--md-sys-color-surface-container-high);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.ac-submodal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 10px 16px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+
+.ac-submodal-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ac-submodal-text {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.ac-submodal-server-box {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--md-sys-color-surface-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ac-submodal-url-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--md-sys-color-primary);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.ac-submodal-url-btn:hover {
+  text-decoration: underline;
+}
+
+.ac-submodal-footer {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 </style>
