@@ -11,7 +11,7 @@ import { getOpenerSharedHost } from './sharedHost';
 export type ResolvedColorScheme = 'dark' | 'light';
 
 const DEFAULT_SEED_HEX = '#4C8DF6';
-const DEFAULT_HUE = 217;
+const DEFAULT_HUE = 165;
 
 function hexToRgb(hex: string): [number, number, number] | null {
   const clean = hex.trim().replace(/^#/, '');
