@@ -157,9 +157,6 @@ export function isAllowedExternalHttpUrl(rawUrl: string): boolean {
     ) {
       return false;
     }
-    if (typeof window !== 'undefined' && window.location?.origin && parsed.origin === window.location.origin) {
-      return false;
-    }
     return true;
   } catch {
     return false;
