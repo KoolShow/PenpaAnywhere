@@ -1,4 +1,22 @@
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Properties
+
+val packageJsonFile = rootProject.file("../package.json")
+val resolvedVersionName = System.getenv("APP_VERSION")
+    ?.takeIf { it.isNotBlank() }
+    ?.removePrefix("v")
+    ?: Regex(""""version"\s*:\s*"([^"]+)"""")
+        .find(packageJsonFile.readText())
+        ?.groupValues?.get(1)
+    ?: "0.0.0"
+
+val resolvedVersionCode = System.getenv("ANDROID_VERSION_CODE")
+    ?.toIntOrNull()
+    ?: ZonedDateTime.now(ZoneOffset.UTC)
+        .format(DateTimeFormatter.ofPattern("yyMMddHH"))
+        .toInt()
 
 plugins {
     id("com.android.application")
@@ -13,8 +31,8 @@ android {
         applicationId = "io.github.koolshow.penpaanywhere"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
     }
 
     signingConfigs {
