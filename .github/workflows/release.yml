@@ -151,10 +151,10 @@ jobs:
           node scripts/gen-icons.mjs
           pnpm run sync:penpa
 
-      - name: Build Windows Tauri 2 release
+      - name: Build Windows Tauri 2 release (standard)
         run: pnpm exec tauri build
 
-      - name: Collect Windows release assets
+      - name: Collect standard Windows release assets
         shell: pwsh
         env:
           TAG: ${{ needs.meta.outputs.tag }}
@@ -166,6 +166,18 @@ jobs:
           }
           Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName "release-assets/PenpaAnywhere-$env:TAG-windows-x64.msi"
+          }
+
+      - name: Build Windows Tauri 2 release (bundled WebView2 Runtime)
+        run: pnpm exec tauri build --bundles nsis --config src-tauri/tauri.windows-offline.conf.json
+
+      - name: Collect offline Windows release asset
+        shell: pwsh
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "release-assets/PenpaAnywhere-$env:TAG-windows-x64-offline-setup.exe"
           }
           Get-ChildItem release-assets
 
@@ -217,6 +229,9 @@ jobs:
           node scripts/gen-icons.mjs
           pnpm run sync:penpa
 
+      - name: Install create-dmg
+        run: brew install create-dmg
+
       - name: Build & package macOS Apple Silicon (aarch64)
         env:
           TAG: ${{ needs.meta.outputs.tag }}
@@ -226,7 +241,22 @@ jobs:
           APP_DIR="src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
           codesign --force --deep --sign - "${APP_DIR}/PenpaAnywhere.app"
           tar -czf "release-assets/PenpaAnywhere-${TAG}-macos-apple-silicon.app.tar.gz" -C "${APP_DIR}" PenpaAnywhere.app
-          hdiutil create -volname "PenpaAnywhere" -srcfolder "${APP_DIR}/PenpaAnywhere.app" -ov -format UDZO "release-assets/PenpaAnywhere-${TAG}-macos-apple-silicon.dmg"
+          rm -rf dmg-stage-arm64 && mkdir -p dmg-stage-arm64
+          cp -R "${APP_DIR}/PenpaAnywhere.app" dmg-stage-arm64/
+          create-dmg \
+            --volname "PenpaAnywhere" \
+            --volicon "src-tauri/icons/icon.icns" \
+            --background "src-tauri/icons/dmg-background.png" \
+            --window-pos 200 120 \
+            --window-size 660 400 \
+            --icon-size 76 \
+            --icon "PenpaAnywhere.app" 165 200 \
+            --hide-extension "PenpaAnywhere.app" \
+            --app-drop-link 495 200 \
+            --no-internet-enable \
+            "release-assets/PenpaAnywhere-${TAG}-macos-apple-silicon.dmg" \
+            "dmg-stage-arm64"
+          rm -rf dmg-stage-arm64
 
       - name: Build & package macOS Intel (x86_64)
         env:
@@ -236,7 +266,22 @@ jobs:
           APP_DIR="src-tauri/target/x86_64-apple-darwin/release/bundle/macos"
           codesign --force --deep --sign - "${APP_DIR}/PenpaAnywhere.app"
           tar -czf "release-assets/PenpaAnywhere-${TAG}-macos-intel.app.tar.gz" -C "${APP_DIR}" PenpaAnywhere.app
-          hdiutil create -volname "PenpaAnywhere" -srcfolder "${APP_DIR}/PenpaAnywhere.app" -ov -format UDZO "release-assets/PenpaAnywhere-${TAG}-macos-intel.dmg"
+          rm -rf dmg-stage-x64 && mkdir -p dmg-stage-x64
+          cp -R "${APP_DIR}/PenpaAnywhere.app" dmg-stage-x64/
+          create-dmg \
+            --volname "PenpaAnywhere" \
+            --volicon "src-tauri/icons/icon.icns" \
+            --background "src-tauri/icons/dmg-background.png" \
+            --window-pos 200 120 \
+            --window-size 660 400 \
+            --icon-size 76 \
+            --icon "PenpaAnywhere.app" 165 200 \
+            --hide-extension "PenpaAnywhere.app" \
+            --app-drop-link 495 200 \
+            --no-internet-enable \
+            "release-assets/PenpaAnywhere-${TAG}-macos-intel.dmg" \
+            "dmg-stage-x64"
+          rm -rf dmg-stage-x64
           ls -lh release-assets
 
       - name: Upload macOS release assets
