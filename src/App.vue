@@ -810,6 +810,17 @@ async function tryFlushPendingGridImport(gridId: string): Promise<void> {
   if (!bridge || !bridge.isReady() || !bridge.importUrl) return;
   pendingGridImports.delete(gridId);
   const ok = await bridge.importUrl(url);
+  if (ok) {
+    // Allow Penpa+ canvas resize & bridge metrics sync before resetting the board quad
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 150));
+    if (fullCanvasEnabled.value) {
+      scene.resetTargetsSize([gridId]);
+    } else {
+      scene.resetSimpleOverlayWorkspace();
+    }
+    overlaySync.scheduleSyncOverlayHitRegions();
+    multiMonitor.scheduleWorldStateBroadcast();
+  }
   showHostToast(ok ? messages.value.deepLink.imported : messages.value.deepLink.failed);
 }
 
@@ -1446,6 +1457,18 @@ function onViewportResizeForHost() {
   }
 }
 
+function onWindowPaste(e: ClipboardEvent) {
+  const target = e.target instanceof Element ? e.target : document.activeElement;
+  if (isEditableElement(target)) return;
+  const text = e.clipboardData?.getData('text/plain')?.trim() ?? '';
+  if (text && extractImportableUrlFromDeepLink(text)) {
+    e.preventDefault();
+    handleIncomingDeepLink(text);
+    return;
+  }
+  mediaImport.onPaste(e);
+}
+
 onMounted(async () => {
   scene.applyInitialGridViewportLayoutIfNeeded();
   handleStorageErrorDetail(consumePendingStorageError());
@@ -1458,7 +1481,7 @@ onMounted(async () => {
   window.visualViewport?.addEventListener('resize', onViewportResizeForHost);
   window.screen?.orientation?.addEventListener?.('change', onViewportResizeForHost);
   window.addEventListener(STORAGE_ERROR_EVENT, onStorageErrorEvent);
-  window.addEventListener('paste', mediaImport.onPaste);
+  window.addEventListener('paste', onWindowPaste);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
   window.addEventListener('contextmenu', onWindowContextMenu);
@@ -1662,7 +1685,7 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('resize', onViewportResizeForHost);
   window.screen?.orientation?.removeEventListener?.('change', onViewportResizeForHost);
   window.removeEventListener(STORAGE_ERROR_EVENT, onStorageErrorEvent);
-  window.removeEventListener('paste', mediaImport.onPaste);
+  window.removeEventListener('paste', onWindowPaste);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('keyup', onKeyUp);
   window.removeEventListener('contextmenu', onWindowContextMenu);
