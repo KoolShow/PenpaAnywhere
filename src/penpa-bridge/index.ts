@@ -178,6 +178,19 @@ import {
         bridgeCore.setHostLanguageOverride,
         bridgeCore.patchDuplicateControl,
       ),
+    importUrl: async (url: string): Promise<boolean> => {
+      const w = window as PenpaBridgeWindow & { import_url?: (u: string) => Promise<void> | void };
+      if (typeof w.import_url !== 'function') return false;
+      try {
+        await w.import_url(url);
+        bridgeCore.forceRedraw();
+        bridgeCore.saveDraftNow?.();
+        return true;
+      } catch (err) {
+        console.warn('[PenpaBridge] import_url failed:', err);
+        return false;
+      }
+    },
     subscribe: bridgeCore.subscribe,
   };
 })();

@@ -56,6 +56,7 @@ export interface PenpaIframeBridge {
   setMd3Tokens?(tokens: Record<string, string>): void;
   setCustomCss?(css: string): void;
   setLanguage?(lang: 'ZH' | 'EN' | 'JP'): void;
+  importUrl?(url: string): Promise<boolean>;
   subscribe(fn: (version: number) => void): () => void;
 }
 

@@ -1493,6 +1493,7 @@ export function useCanvasScene(options: UseCanvasSceneOptions) {
     elements.value = [...elements.value, newGrid];
     raiseDock(id, false);
     selectElement(id);
+    return id;
   }
 
   watch(
