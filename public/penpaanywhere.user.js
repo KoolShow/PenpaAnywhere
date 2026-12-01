@@ -3,7 +3,7 @@
 // @name:zh-CN   在 PenpaAnywhere 中打开
 // @name:ja      PenpaAnywhere で開く
 // @namespace    https://koolshow.github.io/PenpaAnywhere/
-// @version      1.0.1
+// @version      1.0.0
 // @description  Automatically open Penpa+, puzz.link, etc. in PenpaAnywhere on new tab
 // @description:zh-CN 新标签页打开 Penpa+ 或 puzz.link 等谜题时自动跳转到 PenpaAnywhere
 // @description:ja 新しいタブで Penpa+・puzz.link などを開いたときに自動で PenpaAnywhere を起動
